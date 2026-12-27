@@ -2,63 +2,48 @@
 """
 plugins/exe_builder/main_plugin.py
 
-Bygger en .exe (PyInstaller, onedir som standard) av de filer som är
+Bygger en .exe (PyInstaller, onefile som standard) av de filer som är
 ikryssade i AIDE. Exportformat: "exe" -> AIDE Box/exe/<namn>/
 
 ANVÄNDNING:
   1. Skanna projektets källmapp i AIDE.
   2. Kryssa ur det som INTE ska in i bygget (config/, assets/, plugins/,
      providers/ ... samt .env och annat känsligt).
-  3. Välj exportformat "exe" och kör "Bygg paket".
-  4. Flytta .exe-filen till rätt plats och lägg dina utkryssade
-     mappar bredvid den. (Med "onefile": false får du istället en mapp
-     med _internal som måste flyttas i sin helhet.)
+  3. Justera eventuella byggval i AIDE:s "Plugin-inställningar"
+     (onefile, fönsterläge, ikon, plugin-värd-stdlib, extra datamappar,
+     pipreqs, extra paket, hidden imports, collect_all, ignore_unresolved).
+  4. Välj exportformat "exe" och kör "Bygg paket".
 
 VAD SOM HÄNDER:
   1. Förkontroll (autocancel): Python, entry point, ikon. Hittas
      problem avbryts allt med en förklaring i loggen, INNAN något
      dyrt startar.
-  2. De ikryssade filerna kopieras till en tillfällig stagingmapp med
-     mappstrukturen intakt (känsliga filer hoppas alltid över).
-  3. Icke-Python-filer bland de ikryssade filerna läggs automatiskt till
-     som PyInstaller-data med samma relativa sökväg i den byggda appen.
+  2. De ikryssade filerna (samt eventuella valda `extra_data_dirs`)
+     kopieras till en tillfällig stagingmapp med mappstrukturen intakt
+     (känsliga filer hoppas alltid över).
+  3. Icke-Python-filer i staging läggs automatiskt till som
+     PyInstaller-data med samma relativa sökväg i den byggda appen.
      Exempel: manual/manual.html -> manual/manual.html i EXE:n.
-  4. Beroenden: finns en requirements.txt bland de ikryssade filerna
-     används den. Annars används en sparad <projekt>.requirements.txt i
-     AIDE Box/exe/, och saknas även den upptäcks beroendena med pipreqs
-     i en separat, isolerad venv (projektets egna moduler filtreras
-     bort) och listan sparas dit för att kunna redigeras för hand.
-     Därefter skapas en tillfällig venv där beroenden + PyInstaller
-     installeras.
-  5. PyInstaller körs. Varje steg har timeout.
-  6. Resultatet kopieras till AIDE Box/exe/<namn>/. Standard är
-     ONEFILE: en enda .exe med biblioteken inbakade. Nackdelar: något
-     långsammare start och oftare antivirus-falsklarm än onedir.
+  4. Deterministisk beroendeordning:
+       a) Beroenden hämtas från ikryssad requirements.txt, annars sparad
+          <projekt>.requirements.txt i AIDE Box/exe/, annars pipreqs
+          (om `use_pipreqs` är aktiverat).
+       b) Eventuella `extra_packages` från Plugin-inställningar läggs
+          till i den samlade listan (dedupliserat).
+       c) Samtliga beroenden installeras i en isolerad venv FÖRE
+          PyInstaller, och auto-collect (`customtkinter`, `tkinterweb`)
+          kontrolleras mot hela den samlade paketmängden.
+  5. PyInstaller körs med timeout per steg och resultatet kopieras till
+     AIDE Box/exe/<namn>/.
 
-KONFIGURATION:
-  <projekt>.build_config.json i AIDE Box/exe/. Skapas som utkast vid
-  första bygget (skrivs aldrig över). Fält som saknas upptäcks
-  automatiskt.
+KONFIGURATION & PRIORITET:
+  Inställningar i AIDE:s "Plugin-inställningar" gäller globalt för
+  byggen. Om en <projekt>.build_config.json finns i AIDE Box/exe/ och
+  har ett explicit värde satt vinner den som per-projekt-override.
 
-AVBROTT:
-  Autocancel vid förkontrollfel, timeout per steg och när AIDE
-  stängs (shutdown() dödar en pågående byggprocess). Avbrott sker
-  "så snart som möjligt", inte omedelbart.
-
-Följer AIDEPlugin-kontraktet: skriver aldrig utanför export_dir,
-respekterar conflict_strategy, och returnerar None + loggar vid fel.
-
-Kräver en vanlig Python 3.8+ på datorn (med venv) och internet vid
-bygget (pip). pipreqs installeras automatiskt i en tillfällig venv.
-
-Konsolfönster: GUI-program (tkinter, customtkinter, PyQt, ...) byggs
-utan konsolfönster automatiskt. "windowed": true/false i configen vinner.
-Utan konsol syns inga print()-utskrifter — sätt "windowed": false när du
-felsöker ett bygge.
-
-Kända begränsningar: pipreqs missar dynamiska importer och paket vars
-importnamn skiljer sig från paketnamnet — lägg i så fall till dem i
-<projekt>.requirements.txt eller "hidden_imports" i configen.
+Följer AIDEPlugin-kontraktet (API v2): skriver aldrig utanför
+export_dir, respekterar conflict_strategy, och returnerar None +
+loggar vid fel.
 """
 
 from __future__ import annotations
@@ -74,7 +59,9 @@ import threading
 import time
 import traceback
 from pathlib import Path
+from typing import Any
 
+from core.classifier import match_sensitive
 from core.plugin_base import AIDEPlugin, PluginFileInfo
 from core.security import (
     ConflictStrategy,
@@ -98,9 +85,34 @@ AUTO_COLLECT_ALL = {
     "tkinterweb": "tkinterweb",
 }
 
+# Utökade standardbiblioteksmoduler som PyInstaller annars strippar bort,
+# men som dynamiska .gbp-/plugin-värdar (AIDE, GameBridge, CACHE) ofta
+# behöver när tredjepartspaket i plugins laddas vid körning.
+PLUGIN_HOST_COLLECT_ALL = [
+    "xml",
+    "html",
+    "email",
+    "http",
+    "urllib",
+]
+
+PLUGIN_HOST_HIDDEN_IMPORTS = [
+    "secrets",
+    "uuid",
+    "hmac",
+    "sqlite3",
+    "csv",
+    "ssl",
+    "decimal",
+    "fractions",
+    "numbers",
+    "logging.handlers",
+    "logging.config",
+]
+
 IGNORED_TOP_DIRS = {
     ".git", "__pycache__", "venv", ".venv", "build", "dist",
-    "node_modules", ".idea", ".vscode",
+    "node_modules", ".idea", ".vscode", "aide box",
 }
 
 PYPI_JSON_SERVER = "https://pypi.org/pypi/"
@@ -295,29 +307,55 @@ def _detect_requirements(
     return candidates[0]
 
 
+def _normalize_name(
+    name: str,
+) -> str:
+    return re.sub(
+        r"[-_.]+",
+        "_",
+        name.strip().lower(),
+    )
+
+
+def _extract_pkg_key(spec: str) -> str:
+    """Extraherar normaliserat paketnamn från t.ex. 'Pillow>=10.0' -> 'pillow'."""
+    cleaned = spec.split("#", 1)[0].strip()
+    match = re.match(r"[A-Za-z0-9_.\-]+", cleaned)
+    if not match:
+        return ""
+    return _normalize_name(match.group(0))
+
+
+def _merge_requirement_specs(*spec_lists: list[str]) -> list[str]:
+    """
+    Slår samman kravlistor i deterministisk ordning och tar bort
+    dubbletter baserat på normaliserat paketnamn (första förekomsten vinner).
+    """
+    merged: list[str] = []
+    seen: set[str] = set()
+
+    for specs in spec_lists:
+        for raw in specs:
+            line = raw.split("#", 1)[0].strip()
+            if not line or line.startswith("-"):
+                continue
+            key = _extract_pkg_key(line)
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            merged.append(line)
+
+    return merged
+
+
 def _package_names(
-    requirements_text: str,
+    requirement_lines: list[str],
 ) -> set[str]:
     names = set()
-
-    for raw in requirements_text.splitlines():
-        line = raw.split("#", 1)[0].strip()
-
-        if not line or line.startswith("-"):
-            continue
-
-        match = re.match(
-            r"[A-Za-z0-9_.\-]+",
-            line,
-        )
-
-        if match:
-            names.add(
-                match.group(0)
-                .lower()
-                .replace("-", "_")
-            )
-
+    for line in requirement_lines:
+        key = _extract_pkg_key(line)
+        if key:
+            names.add(key)
     return names
 
 
@@ -371,17 +409,6 @@ def _venv_python(
     )
 
 
-def _normalize_name(
-    name: str,
-) -> str:
-
-    return re.sub(
-        r"[-_.]+",
-        "_",
-        name.strip().lower(),
-    )
-
-
 def _local_module_names(
     root: Path,
 ) -> set[str]:
@@ -426,16 +453,8 @@ def _filter_local_modules(
     kept = []
 
     for line in lines:
-        match = re.match(
-            r"[A-Za-z0-9_.\-]+",
-            line,
-        )
-
-        if (
-            match
-            and _normalize_name(match.group(0))
-            in local_names
-        ):
+        key = _extract_pkg_key(line)
+        if key and key in local_names:
             log(
                 "   Hoppar över projektets egen modul "
                 f"(inte ett PyPI-paket): {line}"
@@ -484,22 +503,40 @@ def _kill_tree(
             pass
 
 
+def _list_top_level_dirs(source_roots: list[str]) -> list[str]:
+    """Returnerar sorterade toppnivåmappar i källrötterna (exkl. ignorerade)."""
+    found: set[str] = set()
+    for root in source_roots or []:
+        if not root or not os.path.isdir(root):
+            continue
+        try:
+            entries = os.listdir(root)
+        except OSError:
+            continue
+        for entry in entries:
+            if entry.startswith("."):
+                continue
+            if entry.lower() in IGNORED_TOP_DIRS:
+                continue
+            if os.path.isdir(os.path.join(root, entry)):
+                found.add(entry)
+    return sorted(found, key=str.lower)
+
+
 def _unreported_top_dirs(
     source_root: str,
-    included: list[PluginFileInfo],
+    staged_rel_paths: set[str],
 ) -> list[str]:
-
     used = {
-        f.relative_path.split("/")[0]
-        for f in included
-        if "/" in f.relative_path
+        rel.split("/")[0]
+        for rel in staged_rel_paths
+        if "/" in rel
     }
 
     try:
         entries = sorted(
             os.listdir(source_root)
         )
-
     except OSError:
         return []
 
@@ -510,67 +547,42 @@ def _unreported_top_dirs(
             os.path.join(source_root, e)
         )
         and e not in used
-        and e not in IGNORED_TOP_DIRS
+        and e.lower() not in IGNORED_TOP_DIRS
+        and not e.startswith(".")
     ]
 
 
-def _pyinstaller_data_args(
-    files: list[PluginFileInfo],
+def _pyinstaller_data_args_from_staging(
     staging: Path,
     log,
 ) -> list[str]:
     """
-    Skapar PyInstaller --add-data-argument för alla ikryssade
-    icke-Python-filer.
+    Skapar PyInstaller --add-data-argument för alla icke-Python-filer
+    som ligger i stagingmappen (både ikryssade filer och extra_data_dirs).
 
     Exempel:
-
         staging/manual/manual.html
-
     blir:
-
         --add-data
         staging/manual/manual.html;manual
-
     vilket ger:
-
         _MEIPASS/manual/manual.html
     """
-
     args: list[str] = []
 
-    for f in files:
-        if f.extension.lower() == ".py":
-            continue
-
-        relative_path = Path(
-            f.relative_path.replace("\\", "/")
-        )
-
-        source_path = staging / relative_path
-
+    for source_path in sorted(staging.rglob("*")):
         if not source_path.is_file():
             continue
+        if source_path.suffix.lower() == ".py":
+            continue
 
-        parent = relative_path.parent.as_posix()
+        rel_path = source_path.relative_to(staging)
+        parent = rel_path.parent.as_posix()
+        destination = "." if parent == "." else parent
 
-        if parent == ".":
-            destination = "."
-        else:
-            destination = parent
-
-        data_spec = (
-            f"{source_path}{os.pathsep}{destination}"
-        )
-
-        args += [
-            "--add-data",
-            data_spec,
-        ]
-
-        log(
-            f"   Data: {f.relative_path} -> {destination}"
-        )
+        data_spec = f"{source_path}{os.pathsep}{destination}"
+        args += ["--add-data", data_spec]
+        log(f"   Data: {rel_path.as_posix()} -> {destination}")
 
     return args
 
@@ -585,6 +597,15 @@ class _ExeBuilder:
         self._cancel = threading.Event()
         self._lock = threading.Lock()
         self._proc: subprocess.Popen | None = None
+        self._plugin_settings: dict[str, Any] = {}
+
+    def apply_settings(self, settings: dict[str, Any]) -> None:
+        with self._lock:
+            self._plugin_settings = dict(settings)
+
+    def _get_settings_snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            return dict(self._plugin_settings)
 
     def cancel(self) -> None:
         self._cancel.set()
@@ -706,7 +727,7 @@ class _ExeBuilder:
         timeouts: dict,
         ignore_unresolved: set,
         log,
-    ) -> Path | None:
+    ) -> list[str]:
 
         log(
             "   Ingen requirements.txt — upptäcker beroenden "
@@ -774,7 +795,7 @@ class _ExeBuilder:
             raise BuildAborted(
                 "kunde inte upptäcka beroenden automatiskt "
                 f"({exc}). Kryssa i en requirements.txt, "
-                "eller sätt \"requirements\": false i configen "
+                "eller stäng av 'use_pipreqs' i Plugin-inställningar "
                 "om projektet inte har några externa beroenden."
             )
 
@@ -797,8 +818,7 @@ class _ExeBuilder:
                 + ". Orsak: nätverksproblem, eller så finns "
                 "paketet inte på PyPI. Kryssa i en "
                 "requirements.txt, eller lägg namnen i "
-                "\"ignore_unresolved\" i configen om de "
-                "medvetet ska hoppas över."
+                "'ignore_unresolved' i Plugin-inställningar."
             )
 
         raw = (
@@ -821,7 +841,7 @@ class _ExeBuilder:
                 "   pipreqs hittade inga externa beroenden — "
                 "projektet verkar bara använda standardbiblioteket."
             )
-            return None
+            return []
 
         header = (
             "# Skapad av AIDE EXE Builder (pipreqs). "
@@ -851,19 +871,7 @@ class _ExeBuilder:
                 f"⚠ Kunde inte spara beroendelistan: {exc}"
             )
 
-            fallback = (
-                tmp_dir
-                / "requirements_discovered.txt"
-            )
-
-            fallback.write_text(
-                "\n".join(lines) + "\n",
-                encoding="utf-8",
-            )
-
-            return fallback
-
-        return Path(saved_req)
+        return lines
 
     def export(
         self,
@@ -916,17 +924,9 @@ class _ExeBuilder:
                 f"{type(exc).__name__}: {exc}"
             )
 
-            # AIDE körs som windowed EXE, så traceback syns inte
-            # automatiskt i någon konsol. Skriv därför traceback-raderna
-            # direkt till AIDE:s vanliga plugin-logg.
-            log(
-                "TRACEBACK:"
-            )
-
+            log("TRACEBACK:")
             for line in traceback.format_exc().splitlines():
-                log(
-                    f"   {line}"
-                )
+                log(f"   {line}")
 
             return None
 
@@ -948,8 +948,9 @@ class _ExeBuilder:
         safe_name = sanitize_filename(
             project_name
         )
+        ui_cfg = self._get_settings_snapshot()
 
-        # ---- config ----------------------------------------------------
+        # ---- per-projekt override-config (om den finns) ---------------
 
         cfg_path = ensure_within_export_dir(
             export_dir,
@@ -979,7 +980,7 @@ class _ExeBuilder:
                 )
 
             log(
-                f"Läste konfiguration: {cfg_path}"
+                f"Läste projekt-override: {cfg_path}"
             )
 
         saved_req = ensure_within_export_dir(
@@ -990,7 +991,6 @@ class _ExeBuilder:
         timeouts = dict(
             DEFAULT_TIMEOUTS
         )
-
         timeouts.update(
             cfg.get("timeouts") or {}
         )
@@ -1044,6 +1044,7 @@ class _ExeBuilder:
                 "\"entry\" i build_config.json."
             )
 
+        use_pipreqs = bool(ui_cfg.get("use_pipreqs", True))
         cfg_req = cfg.get("requirements")
 
         req_file = _detect_requirements(
@@ -1063,15 +1064,14 @@ class _ExeBuilder:
 
         if req_file is not None:
             req_desc = req_file.relative_path
-
         elif cfg_req is False:
             req_desc = "ingen (config: false)"
-
         elif os.path.isfile(saved_req):
             req_desc = "sparad lista"
-
-        else:
+        elif use_pipreqs:
             req_desc = "pipreqs-upptäckt"
+        else:
+            req_desc = "ingen (pipreqs avstängt)"
 
         python_cmd, python_info = _find_python()
 
@@ -1083,31 +1083,32 @@ class _ExeBuilder:
                 "att 'python' eller 'py' finns i PATH."
             )
 
-        if cfg.get("windowed") is None:
-            gui_lib = _detect_gui(
-                files
-            )
-
-            windowed = gui_lib is not None
-
-            if gui_lib:
-                log(
-                    f"Upptäckte GUI-biblioteket '{gui_lib}' "
-                    "— bygger utan konsolfönster "
-                    "(sätt \"windowed\": false i configen "
-                    "för att behålla det)."
-                )
-
+        # Fönsterläge: build_config.json ("windowed": bool) vinner över
+        # Plugin-inställningar ("windowed_mode": "auto" | "windowed" | "console").
+        if cfg.get("windowed") is not None:
+            windowed = bool(cfg.get("windowed"))
         else:
-            windowed = bool(
-                cfg.get("windowed")
-            )
+            w_mode = str(ui_cfg.get("windowed_mode", "auto")).strip().lower()
+            if w_mode == "windowed":
+                windowed = True
+            elif w_mode == "console":
+                windowed = False
+            else:
+                gui_lib = _detect_gui(files)
+                windowed = gui_lib is not None
+                if gui_lib:
+                    log(
+                        f"Upptäckte GUI-biblioteket '{gui_lib}' "
+                        "— bygger utan konsolfönster "
+                        "(ändra 'Fönsterläge' i Plugin-inställningar "
+                        "för att behålla konsolen)."
+                    )
 
+        # Ikon: build_config.json vinner över Plugin-inställningar.
         icon_arg = None
-
-        if cfg.get("icon"):
-            icon_path = cfg["icon"]
-
+        raw_icon = cfg.get("icon") if cfg.get("icon") else ui_cfg.get("icon", "")
+        if raw_icon:
+            icon_path = str(raw_icon).strip()
             if (
                 not os.path.isabs(icon_path)
                 and source_roots
@@ -1119,7 +1120,6 @@ class _ExeBuilder:
 
             if os.path.isfile(icon_path):
                 icon_arg = icon_path
-
             else:
                 problems.append(
                     f"Ikonfilen finns inte: {icon_path}"
@@ -1175,58 +1175,6 @@ class _ExeBuilder:
             )
             return None
 
-        # ---- utkast till config ---------------------------------------
-
-        if not cfg_existed:
-            draft = {
-                "_notes": (
-                    "Redigera och bygg igen. Saknade fält "
-                    "upptäcks automatiskt. requirements: "
-                    "sökväg bland ikryssade filer, false = "
-                    "bygg utan beroenden, null = "
-                    "requirements.txt eller pipreqs."
-                ),
-                "name": name,
-                "entry": entry.relative_path,
-                "requirements": (
-                    req_file.relative_path
-                    if req_file
-                    else None
-                ),
-                "windowed": windowed,
-                "onefile": True,
-                "icon": None,
-                "ignore_unresolved": [],
-                "hidden_imports": [],
-                "collect_all": [],
-                "extra_pyinstaller_args": [],
-                "timeouts": DEFAULT_TIMEOUTS,
-            }
-
-            try:
-                with open(
-                    cfg_path,
-                    "w",
-                    encoding="utf-8",
-                ) as fh:
-                    json.dump(
-                        draft,
-                        fh,
-                        ensure_ascii=False,
-                        indent=2,
-                    )
-
-                log(
-                    f"Skapade konfigurationsutkast: "
-                    f"{cfg_path}"
-                )
-
-            except OSError as exc:
-                log(
-                    f"⚠ Kunde inte skriva "
-                    f"konfigurationsutkast: {exc}"
-                )
-
         # ---- bygget ----------------------------------------------------
 
         with tempfile.TemporaryDirectory(
@@ -1240,12 +1188,13 @@ class _ExeBuilder:
 
             log(
                 f"[1/5] Kopierar {len(files)} "
-                "fil(er) till staging ..."
+                "ikryssad(e) fil(er) till staging ..."
             )
 
             staging_root = os.path.realpath(
                 staging
             )
+            staged_rel_paths: set[str] = set()
 
             for f in files:
                 dest = os.path.realpath(
@@ -1272,20 +1221,54 @@ class _ExeBuilder:
                     f.absolute_path,
                     dest,
                 )
+                staged_rel_paths.add(f.relative_path.replace("\\", "/"))
+
+            # Kopiera eventuella extra_data_dirs från Plugin-inställningar
+            extra_data_dirs = [
+                str(d).strip().strip("/\\")
+                for d in (ui_cfg.get("extra_data_dirs") or [])
+                if str(d).strip()
+            ]
+            if extra_data_dirs and source_roots:
+                src_root_path = Path(source_roots[0]).resolve()
+                for dir_name in extra_data_dirs:
+                    candidate_dir = (src_root_path / dir_name).resolve()
+                    try:
+                        candidate_dir.relative_to(src_root_path)
+                    except ValueError:
+                        log(f"⚠ Hoppar över ogiltig extra datamapp: {dir_name}")
+                        continue
+
+                    if not candidate_dir.is_dir():
+                        log(f"   Extra datamapp saknas i källan (hoppas över): {dir_name}/")
+                        continue
+
+                    copied_extra = 0
+                    for item in candidate_dir.rglob("*"):
+                        if not item.is_file():
+                            continue
+                        if match_sensitive(item.name):
+                            log(
+                                "⚠ Hoppar över känslig fil i extra datamapp: "
+                                f"{item.relative_to(src_root_path).as_posix()}"
+                            )
+                            continue
+                        rel_from_src = item.relative_to(src_root_path)
+                        dest_file = Path(staging_root) / rel_from_src
+                        os.makedirs(dest_file.parent, exist_ok=True)
+                        if not dest_file.exists():
+                            shutil.copy2(item, dest_file)
+                            copied_extra += 1
+                        staged_rel_paths.add(rel_from_src.as_posix())
+
+                    log(f"   Extra datamapp inkluderas: {dir_name}/ ({copied_extra} nya fil(er))")
 
             # ----------------------------------------------------------
             # DATAFILER
-            #
-            # Alla ikryssade filer som inte är Python-källkod läggs
-            # automatiskt till som PyInstaller-data.
-            #
-            # manual/manual.html
-            # ->
-            # _MEIPASS/manual/manual.html
+            # Alla icke-Python-filer i staging läggs till som --add-data.
             # ----------------------------------------------------------
 
-            data_args = _pyinstaller_data_args(
-                files,
+            data_args = _pyinstaller_data_args_from_staging(
                 staging,
                 log,
             )
@@ -1313,26 +1296,32 @@ class _ExeBuilder:
             )
 
             log(
-                "[3/5] Beroenden och PyInstaller ..."
+                "[3/5] Samlar och installerar beroenden i deterministisk ordning ..."
             )
 
-            req_path: Path | None = None
+            base_req_lines: list[str] = []
 
             if req_file is not None:
-                req_path = (
-                    staging
-                    / req_file.relative_path
+                req_src_path = staging / req_file.relative_path
+                base_req_lines = _parse_requirement_lines(
+                    req_src_path.read_text(
+                        encoding="utf-8",
+                        errors="replace",
+                    )
                 )
 
             elif cfg_req is False:
                 log(
-                    "   Bygger utan beroendelista "
+                    "   Bygger utan basberoendelista "
                     "(\"requirements\": false i configen)."
                 )
 
             elif os.path.isfile(saved_req):
-                req_path = Path(
-                    saved_req
+                base_req_lines = _parse_requirement_lines(
+                    Path(saved_req).read_text(
+                        encoding="utf-8",
+                        errors="replace",
+                    )
                 )
 
                 log(
@@ -1342,39 +1331,46 @@ class _ExeBuilder:
                     "pipreqs igen)"
                 )
 
-            else:
+            elif use_pipreqs:
                 ignore_unresolved = {
                     _normalize_name(str(n))
                     for n in (
-                        cfg.get(
-                            "ignore_unresolved"
-                        )
-                        or []
+                        list(ui_cfg.get("ignore_unresolved") or [])
+                        + list(cfg.get("ignore_unresolved") or [])
                     )
                 }
 
-                req_path = (
-                    self._discover_requirements(
-                        python_cmd,
-                        tmp_dir,
-                        staging,
-                        saved_req,
-                        timeouts,
-                        ignore_unresolved,
-                        log,
-                    )
+                base_req_lines = self._discover_requirements(
+                    python_cmd,
+                    tmp_dir,
+                    staging,
+                    saved_req,
+                    timeouts,
+                    ignore_unresolved,
+                    log,
                 )
 
-            req_names: set[str] = set()
+            else:
+                log("   pipreqs avstängt — använder endast explicit angivna paket.")
 
-            if req_path is not None:
-                req_names = _package_names(
-                    req_path.read_text(
-                        encoding="utf-8",
-                        errors="replace",
-                    )
+            extra_packages = [
+                str(p).strip()
+                for p in (ui_cfg.get("extra_packages") or [])
+                if str(p).strip()
+            ]
+            if extra_packages:
+                log(f"   Extra paket från inställningar: {', '.join(extra_packages)}")
+
+            # Deterministisk ordning: baslista först, extra_packages efteråt, dedupliserat
+            final_req_lines = _merge_requirement_specs(base_req_lines, extra_packages)
+            req_names = _package_names(final_req_lines)
+
+            if final_req_lines:
+                merged_req_path = tmp_dir / "merged_requirements.txt"
+                merged_req_path.write_text(
+                    "\n".join(final_req_lines) + "\n",
+                    encoding="utf-8",
                 )
-
                 self._run(
                     [
                         venv_py,
@@ -1382,7 +1378,7 @@ class _ExeBuilder:
                         "pip",
                         "install",
                         "-r",
-                        str(req_path),
+                        str(merged_req_path),
                     ],
                     "pip (requirements)",
                     timeouts["pip"],
@@ -1410,10 +1406,10 @@ class _ExeBuilder:
             work = tmp_dir / "work"
             spec = tmp_dir / "spec"
 
-            onefile = (
-                cfg.get("onefile", True)
-                is not False
-            )
+            if "onefile" in cfg and cfg["onefile"] is not None:
+                onefile = bool(cfg["onefile"])
+            else:
+                onefile = bool(ui_cfg.get("onefile", True))
 
             cmd = [
                 venv_py,
@@ -1445,9 +1441,24 @@ class _ExeBuilder:
                     icon_arg,
                 ]
 
-            collect = list(
-                cfg.get("collect_all") or []
-            )
+            plugin_host_stdlib = bool(ui_cfg.get("plugin_host_stdlib", False))
+            if plugin_host_stdlib:
+                log(
+                    "   Plugin-värd-stdlib aktivt: inkluderar utökat "
+                    "standardbibliotek (xml, html, email, http, urllib, secrets, uuid, sqlite3, csv, ssl)"
+                )
+
+            # Slå ihop collect_all (plugin_host + UI + project config + auto-collect) deterministiskt
+            collect: list[str] = []
+            base_collect = list(PLUGIN_HOST_COLLECT_ALL) if plugin_host_stdlib else []
+            for item in (
+                base_collect
+                + list(ui_cfg.get("collect_all") or [])
+                + list(cfg.get("collect_all") or [])
+            ):
+                cleaned = str(item).strip()
+                if cleaned and cleaned not in collect:
+                    collect.append(cleaned)
 
             for pkg, collect_name in (
                 AUTO_COLLECT_ALL.items()
@@ -1471,17 +1482,23 @@ class _ExeBuilder:
                     c,
                 ]
 
-            for h in (
-                cfg.get("hidden_imports") or []
+            # Slå ihop hidden_imports (plugin_host + UI + project config) deterministiskt
+            hidden_imports: list[str] = []
+            base_hidden = list(PLUGIN_HOST_HIDDEN_IMPORTS) if plugin_host_stdlib else []
+            for item in (
+                base_hidden
+                + list(ui_cfg.get("hidden_imports") or [])
+                + list(cfg.get("hidden_imports") or [])
             ):
+                cleaned = str(item).strip()
+                if cleaned and cleaned not in hidden_imports:
+                    hidden_imports.append(cleaned)
+
+            for h in hidden_imports:
                 cmd += [
                     "--hidden-import",
                     h,
                 ]
-
-            # ----------------------------------------------------------
-            # Ikryssade icke-Python-filer.
-            # ----------------------------------------------------------
 
             cmd += data_args
 
@@ -1552,13 +1569,13 @@ class _ExeBuilder:
         if source_roots:
             left_out = _unreported_top_dirs(
                 source_roots[0],
-                files,
+                staged_rel_paths,
             )
 
             if left_out:
                 log(
                     "Påminnelse: dessa mappar i källan "
-                    "var utkryssade och ligger inte i bygget: "
+                    "ingick inte i bygget: "
                     + ", ".join(
                         f"{d}/"
                         for d in left_out
@@ -1571,7 +1588,7 @@ class _ExeBuilder:
             log(
                 "Klart: allt är inbakat i .exe-filen. "
                 "Flytta den till rätt plats och lägg "
-                "dina utkryssade mappar bredvid den."
+                "dina externa mappar bredvid den."
             )
 
         else:
@@ -1585,7 +1602,7 @@ class _ExeBuilder:
 
 
 # ----------------------------------------------------------------------
-# Plugin
+# Plugin (API v2)
 # ----------------------------------------------------------------------
 
 class ExeBuilderPlugin(AIDEPlugin):
@@ -1599,7 +1616,7 @@ class ExeBuilderPlugin(AIDEPlugin):
 
     @property
     def plugin_version(self) -> str:
-        return "0.3.1"
+        return "1.1.0"
 
     def initialize(self) -> None:
         print(
@@ -1611,6 +1628,212 @@ class ExeBuilderPlugin(AIDEPlugin):
             self._builder.cancel()
         except Exception:
             pass
+
+    def get_settings_schema(self) -> list[dict[str, Any]]:
+        return [
+            {
+                "key": "info_override",
+                "type": "info",
+                "label": {
+                    "sv": (
+                        "Globala bygginställningar för AIDE EXE Builder. Om en "
+                        "<projekt>.build_config.json finns i AIDE Box/exe/ med "
+                        "explicit satta fält gäller de som per-projekt-override."
+                    ),
+                    "en": (
+                        "Global build settings for AIDE EXE Builder. If a "
+                        "<project>.build_config.json exists in AIDE Box/exe/ with "
+                        "explicitly set fields, those act as per-project overrides."
+                    ),
+                },
+            },
+            {
+                "key": "onefile",
+                "type": "switch",
+                "label": {
+                    "sv": "Bygg som en enda fristående fil (--onefile)",
+                    "en": "Build as a single standalone executable (--onefile)",
+                },
+                "default": True,
+                "help": {
+                    "sv": (
+                        "På: allt packas i en enda .exe-fil. Av: skapar en "
+                        "mapp med .exe + _internal (snabbare uppstart, färre AV-falsklarm)."
+                    ),
+                    "en": (
+                        "On: bundles everything into one .exe file. Off: creates a "
+                        "folder with .exe + _internal (faster startup, fewer AV false positives)."
+                    ),
+                },
+            },
+            {
+                "key": "windowed_mode",
+                "type": "choice",
+                "label": {
+                    "sv": "Fönsterläge (konsolfönster)",
+                    "en": "Window mode (console window)",
+                },
+                "default": "auto",
+                "options": [
+                    {
+                        "value": "auto",
+                        "label": {
+                            "sv": "Automatiskt (dölj konsol om GUI-bibliotek upptäcks)",
+                            "en": "Automatic (hide console if GUI library is detected)",
+                        },
+                    },
+                    {
+                        "value": "windowed",
+                        "label": {
+                            "sv": "Alltid utan konsol (--windowed)",
+                            "en": "Always windowed without console (--windowed)",
+                        },
+                    },
+                    {
+                        "value": "console",
+                        "label": {
+                            "sv": "Alltid med konsol (--console, bra vid felsökning)",
+                            "en": "Always show console (--console, useful for debugging)",
+                        },
+                    },
+                ],
+            },
+            {
+                "key": "plugin_host_stdlib",
+                "type": "switch",
+                "label": {
+                    "sv": "Inkludera utökat standardbibliotek för .gbp-/plugin-värdar (xml, html, sqlite3, csv)",
+                    "en": "Include extended stdlib for .gbp/plugin hosts (xml, html, sqlite3, csv)",
+                },
+                "default": False,
+                "help": {
+                    "sv": (
+                        "Rekommenderas när du bygger appar som laddar dynamiska "
+                        ".gbp-plugins (t.ex. AIDE, GameBridge, CACHE) så att plugins "
+                        "har tillgång till xml, html, email, http, urllib, secrets, uuid, sqlite3, csv och ssl."
+                    ),
+                    "en": (
+                        "Recommended when building apps that load dynamic .gbp plugins "
+                        "(e.g. AIDE, GameBridge, CACHE) so plugins can use xml, "
+                        "html, email, http, urllib, secrets, uuid, sqlite3, csv, and ssl."
+                    ),
+                },
+            },
+            {
+                "key": "icon",
+                "type": "file",
+                "label": {
+                    "sv": "Applikationsikon (.ico)",
+                    "en": "Application icon (.ico)",
+                },
+                "default": "",
+                "help": {
+                    "sv": "Valfri sökväg till en .ico-fil som bäddas in i .exe-filen.",
+                    "en": "Optional path to an .ico file embedded into the executable.",
+                },
+            },
+            {
+                "key": "extra_data_dirs",
+                "type": "multichoice",
+                "label": {
+                    "sv": "Extra datamappar att baka in i EXE:n (--add-data)",
+                    "en": "Extra data folders to bundle into the EXE (--add-data)",
+                },
+                "default": [],
+                "dynamic_source": "top_level_dirs",
+                "help": {
+                    "sv": (
+                        "Välj toppnivåmappar (t.ex. assets, locales) som ska "
+                        "följa med in i .exe-paketet även om de inte är ikryssade i trädet. "
+                        "Känsliga filer (.env, *.key) hoppas alltid över."
+                    ),
+                    "en": (
+                        "Select top-level folders (e.g. assets, locales) to bundle "
+                        "inside the executable even if unchecked in the tree. "
+                        "Sensitive files (.env, *.key) are always skipped."
+                    ),
+                },
+            },
+            {
+                "key": "use_pipreqs",
+                "type": "switch",
+                "label": {
+                    "sv": "Upptäck beroenden automatiskt med pipreqs om requirements.txt saknas",
+                    "en": "Auto-discover dependencies with pipreqs if requirements.txt is missing",
+                },
+                "default": True,
+                "help": {
+                    "sv": "Stäng av om projektet bara använder standardbiblioteket eller om du anger paket manuellt nedan.",
+                    "en": "Turn off if the project only uses the standard library or if you specify packages manually below.",
+                },
+            },
+            {
+                "key": "extra_packages",
+                "type": "list",
+                "label": {
+                    "sv": "Extra PyPI-paket att installera före bygge (komma-separerat)",
+                    "en": "Extra PyPI packages to install before build (comma-separated)",
+                },
+                "default": [],
+                "help": {
+                    "sv": "T.ex. pillow, reportlab, pywin32. Installeras deterministiskt före PyInstaller.",
+                    "en": "E.g. pillow, reportlab, pywin32. Installed deterministically before PyInstaller.",
+                },
+            },
+            {
+                "key": "hidden_imports",
+                "type": "list",
+                "label": {
+                    "sv": "Hidden imports för PyInstaller (komma-separerat)",
+                    "en": "Hidden imports for PyInstaller (comma-separated)",
+                },
+                "default": [],
+                "help": {
+                    "sv": "Moduler som importeras dynamiskt (t.ex. importlib) och missas av statisk analys.",
+                    "en": "Modules imported dynamically (e.g. importlib) missed by static analysis.",
+                },
+            },
+            {
+                "key": "collect_all",
+                "type": "list",
+                "label": {
+                    "sv": "Collect-all paket för PyInstaller (komma-separerat)",
+                    "en": "Collect-all packages for PyInstaller (comma-separated)",
+                },
+                "default": [],
+                "help": {
+                    "sv": "Paket vars datafiler/submoduler måste samlas in helt (customtkinter/tkinterweb hanteras automatiskt).",
+                    "en": "Packages whose data/submodules must be collected completely (customtkinter/tkinterweb are automatic).",
+                },
+            },
+            {
+                "key": "ignore_unresolved",
+                "type": "list",
+                "label": {
+                    "sv": "Ignorera olösta paketnamn i pipreqs (komma-separerat)",
+                    "en": "Ignore unresolved package names in pipreqs (comma-separated)",
+                },
+                "default": [],
+                "help": {
+                    "sv": "Importnamn som pipreqs inte hittar på PyPI men som medvetet ska hoppas över.",
+                    "en": "Import names not found on PyPI by pipreqs that should intentionally be skipped.",
+                },
+            },
+        ]
+
+    def get_dynamic_options(
+        self, source_key: str, context: dict[str, Any]
+    ) -> list[dict[str, Any]] | list[str]:
+        if source_key == "top_level_dirs":
+            source_roots = context.get("source_roots") or []
+            return [
+                {"value": d, "label": f"{d}/"}
+                for d in _list_top_level_dirs(source_roots)
+            ]
+        return []
+
+    def configure(self, values: dict[str, Any]) -> None:
+        self._builder.apply_settings(values)
 
     def get_exporters(self):
         return {

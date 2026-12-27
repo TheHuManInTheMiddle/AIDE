@@ -18,7 +18,7 @@
         "btn_deselect_all": "Avmarkera alla",
         "btn_select_category": "Markera kategori",
         "btn_deselect_category": "Avmarkera kategori",
-        "btn_register_gamebridge": "Registrera för GameBridge",
+        "btn_plugin_settings": "Plugin-inställningar",
 
         "switch_show_binary": "Visa binärfiler",
         "switch_lock_selection": "Lås urval (skydda mot ändringar)",
@@ -77,6 +77,13 @@
         "settings_cancel": "Avbryt",
         "settings_save": "Spara",
 
+        "plugin_settings_window_title": "Plugin-inställningar — A.I.D.E.",
+        "plugin_settings_select_label": "VALD PLUGIN",
+        "plugin_settings_none_available": "Inga laddade plugins har inställningar",
+        "plugin_settings_empty_schema": "Detta plugin saknar konfigurerbara fält.",
+        "plugin_settings_no_options": "Inga alternativ tillgängliga (skanna en källmapp först).",
+        "plugin_settings_browse": "Bläddra...",
+
         "preview_window_title": "Förhandsgranskning — A.I.D.E.",
         "preview_summary": "SAMMANFATTNING",
         "preview_sources": "Källor: {sources}",
@@ -121,7 +128,7 @@
         "btn_deselect_all": "Deselect All",
         "btn_select_category": "Select Category",
         "btn_deselect_category": "Deselect Category",
-        "btn_register_gamebridge": "Register for GameBridge",
+        "btn_plugin_settings": "Plugin Settings",
 
         "switch_show_binary": "Show Binary Files",
         "switch_lock_selection": "Lock Selection (protect from changes)",
@@ -179,6 +186,13 @@
         "settings_hotkeys_header": "Keyboard Shortcuts",
         "settings_cancel": "Cancel",
         "settings_save": "Save",
+
+        "plugin_settings_window_title": "Plugin Settings — A.I.D.E.",
+        "plugin_settings_select_label": "SELECTED PLUGIN",
+        "plugin_settings_none_available": "No loaded plugins expose settings",
+        "plugin_settings_empty_schema": "This plugin has no configurable fields.",
+        "plugin_settings_no_options": "No options available (scan a source folder first).",
+        "plugin_settings_browse": "Browse...",
 
         "preview_window_title": "Preview — A.I.D.E.",
         "preview_summary": "SUMMARY",

@@ -1,7 +1,7 @@
 """
 core/plugin_base.py
 
-Publikt plugin-kontrakt för AIDE.
+Publikt plugin-kontrakt för AIDE (API v2).
 
 Detta är AVSIKTLIGT den enda gränsytan en plugin behöver känna till.
 En pluginutvecklare (mänsklig eller AI) ska kunna bygga en fungerande
@@ -24,7 +24,9 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
+
+PLUGIN_API_VERSION = 2
 
 
 @dataclass(frozen=True)
@@ -75,6 +77,64 @@ class AIDEPlugin(ABC):
 
     def shutdown(self) -> None:
         """Anropas vid programavslut. Ska aldrig kasta ett undantag."""
+        pass
+
+    # ------------------------------------------------------------------
+    # Deklarativa inställningar (API v2 — additivt, valfritt)
+    # ------------------------------------------------------------------
+
+    def get_settings_schema(self) -> list[dict[str, Any]]:
+        """
+        Returnerar en lista av fältdefinitioner som AIDE renderar i det
+        gemensamma dynamiska fönstret för plugin-inställningar.
+
+        Stödda fälttyper ("type"):
+          - "switch"      : bool
+          - "text"        : str
+          - "number"      : int eller float
+          - "choice"      : str (en av "options")
+          - "multichoice" : list[str] (noll eller flera av "options")
+          - "file"        : str (filsökväg via dialog)
+          - "dir"         : str (mappsökväg via dialog)
+          - "list"        : list[str] (redigerbar lista av strängar)
+          - "info"        : visuell hjälptext i UI:t (sparas inte)
+
+        Exempel på fältdefinition:
+            {
+                "key": "chapter_break_level",
+                "type": "choice",
+                "label": {"sv": "Kapitelbrytning", "en": "Chapter break"},
+                "default": "1",
+                "options": [
+                    {"value": "1", "label": "H1 (Standard)"},
+                    {"value": "2", "label": "H1 + H2"},
+                    {"value": "none", "label": "Ingen"},
+                ],
+                "dynamic_source": None,
+                "help": {"sv": "Styr automatiska sidbrytningar.", "en": "..."},
+            }
+        """
+        return []
+
+    def get_dynamic_options(
+        self, source_key: str, context: dict[str, Any]
+    ) -> list[dict[str, Any]] | list[str]:
+        """
+        Anropas av AIDE när ett schemafält har 'dynamic_source' satt.
+        `context` innehåller aktuellt skanningsläge:
+          - "source_roots": list[str]
+          - "scanned_files": list[PluginFileInfo]
+          - "included_files": list[PluginFileInfo]
+
+        Returnerar en lista av strängar eller dicts med {"value": ..., "label": ...}.
+        """
+        return []
+
+    def configure(self, values: dict[str, Any]) -> None:
+        """
+        Anropas av AIDE vid laddning (med sparade + validerade värden)
+        samt direkt när användaren sparar i Plugin-inställningar.
+        """
         pass
 
     # ------------------------------------------------------------------

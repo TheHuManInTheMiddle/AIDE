@@ -2,14 +2,16 @@
 ui/main_window.py
 
 Huvudfönstret för AIDE. Kopplar samman scanner, classifier, file_tree,
-preview, settings_window och exporters till en fungerande desktopapp.
+preview, settings_window, plugin_settings_window och exporters till en
+fungerande desktopapp.
 
 Visuellt stilmatchad mot syskonverktyget G.A.M.E. B.R.I.D.G.E. (se
 ui/theme.py för den delade färgpaletten/typografin) — samma mörka
 CustomTkinter-identitet, statuslampa, panelstruktur och knappstil.
 
 GUI-koden är medvetet hållen skild från filanalys/export-logiken:
-den anropar bara funktioner i core/ och exporters/ (avsnitt 30).
+den anropar bara funktioner i core/ och exporters/ (avsnitt 30), och
+känner aldrig till specifika plugins vid namn.
 """
 
 from __future__ import annotations
@@ -20,6 +22,7 @@ import threading
 import tkinter as tk
 from datetime import datetime
 from tkinter import filedialog, messagebox, ttk
+from typing import Any
 
 import customtkinter as ctk
 
@@ -28,7 +31,7 @@ from core.easter_eggs import maybe_log_daddle
 from core.hotkey_utils import format_shortcut_for_tk
 from core.localization_core import LocalizationCore
 from core.path_core import PathCore
-from core.plugin_base import PluginFileInfo
+from core.plugin_base import AIDEPlugin, PluginFileInfo
 from core.plugin_loader import discover_plugins
 from core.scanner import ScanResult, ScannedFile, scan_sources
 from core.security import ConflictStrategy, sanitize_filename
@@ -39,6 +42,7 @@ from exporters.text_exporter import export_text
 from exporters.tree_exporter import export_tree
 from ui import theme
 from ui.file_tree import FileTreeView
+from ui.plugin_settings_window import PluginSettingsWindow
 from ui.preview import PreviewWindow
 from ui.settings_window import SettingsWindow
 
@@ -87,6 +91,12 @@ class MainWindow(ctk.CTk):
         self.geometry("1220x780")
         self.minsize(960, 620)
         self.configure(fg_color=theme.COLOR_BG_MAIN)
+        ico_path = PathCore.get_absolute_path("assets", "aide.ico")
+        if os.path.isfile(ico_path):
+            try:
+                self.iconbitmap(ico_path)
+            except Exception:
+                pass
 
         self.source_roots: list[str] = []
 
@@ -95,6 +105,7 @@ class MainWindow(ctk.CTk):
         self._worker_thread: threading.Thread | None = None
         self._ui_queue: "queue.Queue" = queue.Queue()
         self._plugin_exporters: dict[str, callable] = {}
+        self._exporter_owner: dict[str, AIDEPlugin] = {}
 
         self._configure_treeview_style()
         self._build_top_bar()
@@ -109,6 +120,7 @@ class MainWindow(ctk.CTk):
             log_callback=self._log,
         )
         self._register_plugin_exporters()
+        self._refresh_plugin_settings_button()
 
         self._poll_queue()
 
@@ -129,7 +141,8 @@ class MainWindow(ctk.CTk):
             fieldbackground=theme.COLOR_BG_PANEL_ALT,
             foreground=theme.COLOR_TEXT_PRIMARY,
             borderwidth=0,
-            rowheight=24,
+            rowheight=26,
+            indent=24,
             font=theme.FONT_UI,
         )
 
@@ -523,10 +536,21 @@ class MainWindow(ctk.CTk):
         if self.settings.show_binary_files:
             self.show_binary_switch.select()
 
-        ctk.CTkButton(
-            grid, text=self.localizer.get_text("btn_register_gamebridge"), command=self._register_for_gamebridge, width=190,
-            fg_color=theme.COLOR_BLUE_DARK, hover_color=theme.COLOR_BLUE,
-        ).grid(row=1, column=6, padx=8, pady=(0, 8), sticky="w")
+        self.plugin_settings_btn = ctk.CTkButton(
+            grid,
+            text=self.localizer.get_text("btn_plugin_settings"),
+            command=self._open_plugin_settings,
+            width=190,
+            fg_color=theme.COLOR_BLUE_DARK,
+            hover_color=theme.COLOR_BLUE,
+        )
+        self.plugin_settings_btn.grid(
+            row=1,
+            column=6,
+            padx=8,
+            pady=(0, 8),
+            sticky="w",
+        )
 
     # ------------------------------------------------------------------
     # Kropp
@@ -823,12 +847,13 @@ class MainWindow(ctk.CTk):
         )
 
     # ------------------------------------------------------------------
-    # Plugins
+    # Plugins & Plugin-inställningar
     # ------------------------------------------------------------------
 
     def _register_plugin_exporters(self):
         """Samlar in exportformat som plugins registrerar och gör dem valbara."""
         self._plugin_exporters.clear()
+        self._exporter_owner.clear()
 
         for plugin in self.plugins.values():
             try:
@@ -849,10 +874,67 @@ class MainWindow(ctk.CTk):
                     continue
 
                 self._plugin_exporters[fmt_name] = fn
+                self._exporter_owner[fmt_name] = plugin
 
         self.export_format_menu.configure(
             values=self._available_export_formats()
         )
+
+    def _configurable_plugins(self) -> list[AIDEPlugin]:
+        """Returnerar alla laddade plugins som exponerar ett inställningsschema."""
+        result: list[AIDEPlugin] = []
+        for plugin in self.plugins.values():
+            try:
+                schema = plugin.get_settings_schema()
+            except Exception:
+                schema = None
+            if schema:
+                result.append(plugin)
+        return result
+
+    def _refresh_plugin_settings_button(self) -> None:
+        """Aktiverar Plugin-inställningar endast om minst en plugin har schema."""
+        has_any = bool(self._configurable_plugins())
+        self.plugin_settings_btn.configure(
+            state="normal" if has_any else "disabled"
+        )
+
+    def _build_plugin_context(self) -> dict[str, Any]:
+        """Bygger aktuellt skanningskontext för plugins med dynamic_source."""
+        all_files = self.file_tree.get_all_files()
+        included_files = self.file_tree.get_included_files()
+        return {
+            "source_roots": list(self.source_roots),
+            "scanned_files": [_to_plugin_file_info(f) for f in all_files],
+            "included_files": [_to_plugin_file_info(f) for f in included_files],
+        }
+
+    def _open_plugin_settings(self) -> None:
+        configurable = self._configurable_plugins()
+        if not configurable:
+            return
+
+        # Smart koppling: om aktivt exportformat tillhör en plugin med
+        # inställningsschema väljs den pluginen automatiskt direkt.
+        active_fmt = self.export_format_var.get()
+        owner = self._exporter_owner.get(active_fmt)
+        initial = owner if owner in configurable else configurable[0]
+
+        PluginSettingsWindow(
+            self,
+            plugins=configurable,
+            initial_plugin=initial,
+            context_provider=self._build_plugin_context,
+            on_saved=self._on_plugin_settings_saved,
+            localizer=self.localizer,
+        )
+
+    def _on_plugin_settings_saved(
+        self,
+        plugin: AIDEPlugin,
+        values: dict[str, Any],
+    ) -> None:
+        self._log(f"Plugin-inställningar sparade: {plugin.plugin_name}")
 
     def _available_export_formats(self) -> list[str]:
         """
@@ -1358,9 +1440,13 @@ class MainWindow(ctk.CTk):
         )
 
     def _start_build(self):
+        fmt = self.settings.default_export_format
         included = self.file_tree.get_included_files()
+        included_dirs = self.file_tree.get_included_dirs()
 
-        if not included:
+        has_tree_dirs_only = (fmt == "tree" and bool(included_dirs))
+
+        if not included and not has_tree_dirs_only:
             messagebox.showwarning(
                 self.localizer.get_text("dialog_nothing_selected_title"),
                 self.localizer.get_text("dialog_nothing_selected_msg"),
@@ -1377,11 +1463,12 @@ class MainWindow(ctk.CTk):
             )
             return
 
-        included = self._apply_plugin_before_export(
-            included
-        )
+        if included:
+            included = self._apply_plugin_before_export(
+                included
+            )
 
-        if not included:
+        if not included and not has_tree_dirs_only:
             messagebox.showwarning(
                 self.localizer.get_text("dialog_nothing_selected_title"),
                 self.localizer.get_text("dialog_nothing_left_after_plugin_msg"),
@@ -1422,7 +1509,6 @@ class MainWindow(ctk.CTk):
 
         def worker():
             written = []
-            fmt = self.settings.default_export_format
 
             log = lambda msg: self._ui_queue.put(
                 ("log", msg)
@@ -1460,6 +1546,7 @@ class MainWindow(ctk.CTk):
                         filename=f"{safe_name}_tree.md",
                         conflict_strategy=strategy,
                         log_callback=log,
+                        included_dirs=included_dirs,
                     )
 
                 elif fmt == "json":
@@ -1653,12 +1740,6 @@ class MainWindow(ctk.CTk):
             on_saved=self._on_settings_saved,
             available_formats=self._available_export_formats(),
         )
-
-    def _register_for_gamebridge(self):
-        from core.plugin_registration import register_for_gamebridge
-
-        path = register_for_gamebridge(PROJECT_ROOT, log_callback=self._log)
-        self.status_var.set(f"Registrerad för GameBridge: {path}")
 
     def _on_settings_saved(
         self,

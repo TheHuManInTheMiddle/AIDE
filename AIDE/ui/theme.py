@@ -47,7 +47,7 @@ FONT_SECTION = ("Arial", 11, "bold")
 FONT_MONO = ("Consolas", 12)
 
 APP_TITLE = "A.I.D.E. — Archive · Identify · Determine · Export"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
 
 
 def status_lamp_color(state: str) -> str:

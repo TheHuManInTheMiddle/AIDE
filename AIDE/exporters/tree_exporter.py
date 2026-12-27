@@ -2,9 +2,10 @@
 exporters/tree_exporter.py
 
 Exporterar ENBART en ASCII-trädrepresentation av de markerade filerna
-— inget filinnehåll. Bra för att snabbt dokumentera eller kommunicera
-ett projekts struktur utan att dumpa kod, t.ex. för att klistra in i
-en chatt eller en PR-beskrivning.
+(och eventuella mappar markerade enbart för trädvisning) — inget
+filinnehåll. Bra för att snabbt dokumentera eller kommunicera ett
+projekts struktur utan att dumpa kod, t.ex. för att klistra in i en
+chatt eller en PR-beskrivning.
 """
 
 from __future__ import annotations
@@ -25,6 +26,7 @@ def export_tree(
     filename: str = "project_tree.md",
     conflict_strategy: ConflictStrategy = ConflictStrategy.NEW_VERSION,
     log_callback=None,
+    included_dirs: list[str] | None = None,
 ) -> str | None:
     os.makedirs(export_dir, exist_ok=True)
     target = ensure_within_export_dir(export_dir, filename)
@@ -34,9 +36,12 @@ def export_tree(
             log_callback(f"Hoppade över befintlig fil: {target}")
         return None
 
-    tree_text = build_ascii_tree(project_name, included_files)
+    tree_text = build_ascii_tree(
+        project_name,
+        included_files,
+        included_dirs=included_dirs,
+    )
 
-    total_size = sum(f.size_bytes for f in included_files)
     by_category: dict[str, int] = {}
     for f in included_files:
         by_category[f.category] = by_category.get(f.category, 0) + 1

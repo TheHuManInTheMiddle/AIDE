@@ -14,6 +14,12 @@ katalog av GbpRuntime innan dess main_plugin.py laddas — det enda som
 skiljer den från en vanlig plugin är VARIFRÅN filen faktiskt laddas.
 Allt annat (AIDEPlugin-kontraktet, hooks, exportörer) är identiskt.
 
+API v2 (deklarativa plugin-inställningar):
+Om en laddad plugin exponerar ett inställningsschema via
+`get_settings_schema()` läser AIDE automatiskt in eventuella sparade
+inställningar (sammanslagna och validerade med schema-defaults) och
+anropar `instance.configure(values)` direkt efter `instance.initialize()`.
+
 Mönstret är medvetet enkelt: ingen registreringsfil krävs, AIDE
 upptäcker plugins genom att skanna katalogstrukturen (samma princip
 som beställningens avsnitt 25 efterfrågar).
@@ -32,9 +38,50 @@ import sys
 
 from core.gbp_runtime import GbpRuntime
 from core.plugin_base import AIDEPlugin
+from core.plugin_settings import PLUGIN_SETTINGS_DIR, load_plugin_settings
 
 
-def discover_plugins(plugin_dir: str, log_callback=None) -> dict[str, AIDEPlugin]:
+def _configure_plugin_on_load(
+    instance: AIDEPlugin,
+    log,
+    settings_dir: str = PLUGIN_SETTINGS_DIR,
+) -> None:
+    """
+    Läser in sparade (och validerade) inställningar för en plugin som
+    exponerar get_settings_schema() och skickar in dem via configure().
+    Ett fel i pluginens schema eller configure() loggas som varning men
+    stoppar aldrig laddningen av pluginet eller resten av AIDE.
+    """
+    try:
+        schema = instance.get_settings_schema()
+    except Exception as exc:
+        log(
+            f"⚠ Plugin '{instance.plugin_name}' kraschade i "
+            f"get_settings_schema(): {exc}"
+        )
+        return
+
+    if not schema:
+        return
+
+    try:
+        values = load_plugin_settings(
+            instance.plugin_name,
+            schema,
+            base_dir=settings_dir,
+        )
+        instance.configure(values)
+    except Exception as exc:
+        log(
+            f"⚠ Kunde inte konfigurera plugin '{instance.plugin_name}': {exc}"
+        )
+
+
+def discover_plugins(
+    plugin_dir: str,
+    log_callback=None,
+    settings_dir: str = PLUGIN_SETTINGS_DIR,
+) -> dict[str, AIDEPlugin]:
     """
     Skannar plugin_dir efter undermappar med antingen en main_plugin.py
     direkt i mappen (uppackad plugin) eller en .gbp-fil (paketerad
@@ -131,6 +178,7 @@ def discover_plugins(plugin_dir: str, log_callback=None) -> dict[str, AIDEPlugin
                 ):
                     instance = attribute()
                     instance.initialize()
+                    _configure_plugin_on_load(instance, log, settings_dir=settings_dir)
                     discovered[instance.plugin_name] = instance
                     log(
                         f"Plugin loaded: '{instance.plugin_name}' "

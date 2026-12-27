@@ -1,74 +1,81 @@
-# Bygga en plugin för A.I.D.E.
+# Building a Plugin for A.I.D.E. (Plugin API v2)
 
-**Den här guiden är fristående.** Du behöver inte tillgång till AIDE:s
-fullständiga källkod för att bygga en fungerande plugin — bara den här
-filen, plus de två små kodstyckena som citeras nedan (`AIDEPlugin` och
-`PluginFileInfo`). Om du implementerar mot kontraktet som beskrivs här
-kommer din plugin att fungera när den släpps i en AIDE-installation.
-
----
-
-## 1. Vad är AIDE?
-
-AIDE (**A**rchive · **I**dentify · **D**etermine · **E**xport) är ett
-lokalt, fristående desktopverktyg som:
-
-1. **Archive** — samlar filer från en eller flera valda källmappar
-   (rekursiv katalogskanning).
-2. **Identify** — klassificerar varje fil (kod, text, konfiguration,
-   bild, dokument, binär, okänd) och flaggar potentiellt känsliga
-   filer.
-3. **Determine** — låter användaren avgöra, via checkboxar, exakt
-   vilka filer som ska ingå i slutresultatet.
-4. **Export** — bygger ett färdigt paket (Markdown/text/JSON, eller ett
-   format din plugin lägger till) till en mapp användaren själv valt.
-
-En plugin hakar in i just dessa fyra faser — se avsnitt 3.
+**This guide is completely self-contained.** You do not need access to AIDE's
+full source code to build a working plugin—only this document and the
+two small interface definitions quoted below (`AIDEPlugin` and
+`PluginFileInfo`). If you implement against the contract described here,
+your plugin will work automatically when dropped into any AIDE installation.
 
 ---
 
-## 2. Var en plugin bor
+## 1. What is AIDE?
+
+AIDE (**A**rchive · **I**dentify · **D**etermine · **E**xport) is a local,
+standalone desktop tool that:
+
+1. **Archive** — collects files from one or more selected source folders
+   (recursive directory scanning).
+2. **Identify** — classifies each file (Code, Text, Configuration/Data, Web,
+   Document, Image, Binary, Unknown) and flags potentially sensitive files.
+3. **Determine** — lets the user decide, via tree checkboxes, the exact
+   files (and directory structures) to include in the output.
+4. **Export** — builds a finished package (Markdown/Text/Tree/JSON, or any
+   custom format added by a plugin) into an output folder.
+
+Plugins hook into these four phases—and in **Plugin API v2**, can also
+declare rich settings schemas that AIDE automatically renders in its unified
+**Plugin Settings** dialog.
+
+---
+
+## 2. Where a Plugin Lives
 
 ```text
 AIDE/
 └── plugins/
-    └── mitt_plugin_namn/       ← valfritt mappnamn, ingen konfigfil krävs
-        └── main_plugin.py       ← MÅSTE heta exakt så
+    └── my_plugin_name/         ← any folder name; no registration file required
+        └── main_plugin.py      ← MUST be named exactly main_plugin.py
 ```
 
-AIDE skannar `plugins/`-katalogen vid uppstart. Varje undermapp som
-innehåller en fil `main_plugin.py` med minst en klass som ärver
-`AIDEPlugin` laddas automatiskt. Inget registreringssteg, inget
-manifest, ingen konfiguration krävs för att en plugin ska hittas.
+AIDE also supports packaged `.gbp` plugins (ZIP archives containing
+`main_plugin.py` and an optional `dependencies/` folder, built using AIDE's
+built-in `gbp` exporter).
 
-En trasig plugin (t.ex. ett Python-undantag vid import) loggas och
-hoppas över — den kraschar aldrig AIDE eller hindrar andra plugins
-från att laddas.
+At startup, AIDE scans `plugins/`. Every subdirectory containing
+`main_plugin.py` (or a `.gbp` archive) with at least one subclass of
+`AIDEPlugin` is discovered, instantiated, initialized, and configured
+automatically.
+
+A broken plugin (e.g., an import error or crash in `initialize()`) is caught,
+logged, and skipped—it will never crash AIDE or block other plugins from
+loading.
 
 ---
 
-## 3. Kontraktet: `AIDEPlugin`
+## 3. The Contract: `AIDEPlugin` (API v2)
 
-Det här är hela gränsytan. Din pluginklass ärver `AIDEPlugin` och
-behöver bara implementera `plugin_name` — allt annat är valfritt att
-skriva över.
+This is the entire public surface area. Your plugin class inherits from
+`AIDEPlugin` and only *must* implement `plugin_name`. Every other method has
+a safe no-op default and can be overridden selectively.
 
 ```python
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
+
+PLUGIN_API_VERSION = 2
 
 
 @dataclass(frozen=True)
 class PluginFileInfo:
-    """Skrivskyddad, stabil vy av en fil som AIDE skickar till plugins."""
-    relative_path: str      # t.ex. "src/core/router.py"
-    absolute_path: str      # fullständig sökväg på disk
-    filename: str           # t.ex. "router.py"
-    extension: str          # t.ex. ".py" (inkl. punkt, gemener)
-    category: str           # AIDE:s kategori, t.ex. "Kod", "Text", "Okänd"
+    """Read-only, stable view of a scanned file passed by AIDE to plugins."""
+    relative_path: str      # e.g. "src/core/router.py"
+    absolute_path: str      # full path on disk
+    filename: str           # e.g. "router.py"
+    extension: str          # e.g. ".py" (lowercase, includes leading dot)
+    category: str           # AIDE category, e.g. "Kod", "Text", "Okänd"
     size_bytes: int
-    is_sensitive: bool      # flaggad av AIDE:s inbyggda känslighetsdetektion
+    is_sensitive: bool      # flagged by AIDE's built-in sensitivity detector
     is_binary: bool
 
 
@@ -77,68 +84,94 @@ class AIDEPlugin(ABC):
     @property
     @abstractmethod
     def plugin_name(self) -> str:
-        """Kort, unikt visningsnamn, t.ex. 'Min Export-plugin'."""
+        """Short, unique display name, e.g. 'My Export Plugin'."""
         raise NotImplementedError
 
     @property
     def plugin_version(self) -> str:
         return "0.1.0"
 
-    # --- Livscykel ---
+    # --- Lifecycle ---
 
     def initialize(self) -> None:
-        """Anropas en gång direkt efter att AIDE laddat pluginet."""
+        """Called once immediately after AIDE loads the plugin."""
         pass
 
     def shutdown(self) -> None:
-        """Anropas vid programavslut. Får aldrig kasta ett undantag."""
+        """Called on application exit. Must never raise an exception."""
         pass
 
-    # --- Identify-fasen ---
+    # --- Declarative Settings (API v2 — optional) ---
+
+    def get_settings_schema(self) -> list[dict[str, Any]]:
+        """
+        Return a list of field definitions rendered in AIDE's unified
+        Plugin Settings window. Return [] if your plugin has no settings.
+        """
+        return []
+
+    def get_dynamic_options(
+        self, source_key: str, context: dict[str, Any]
+    ) -> list[dict[str, Any]] | list[str]:
+        """
+        Called when a schema field defines 'dynamic_source'.
+        `context` contains current scan state:
+          - "source_roots": list[str]
+          - "scanned_files": list[PluginFileInfo]
+          - "included_files": list[PluginFileInfo]
+        """
+        return []
+
+    def configure(self, values: dict[str, Any]) -> None:
+        """
+        Called by AIDE on startup (with saved + schema-validated values)
+        and immediately whenever the user clicks Save in Plugin Settings.
+        """
+        pass
+
+    # --- Identify Phase ---
 
     def on_classify(self, file_info: PluginFileInfo) -> Optional[dict]:
         """
-        Anropas för varje fil som AIDE:s inbyggda klassificerare gav
-        kategorin "Okänd". Returnera None för att inte påverka den,
-        eller en dict:
+        Called for each file classified as "Okänd" (Unknown) by AIDE's core
+        classifier. Return None to leave unchanged, or a dict:
             {"category": "...", "language": "...", "is_sensitive": bool}
         """
         return None
 
-    # --- Determine-fasen ---
+    # --- Determine Phase ---
 
     def on_scan_complete(self, files: list[PluginFileInfo]) -> None:
-        """Informativ hook efter en skanning. Returvärdet ignoreras."""
+        """Informational hook after a scan finishes. Return value is ignored."""
         pass
 
     def on_before_export(
         self, files: list[PluginFileInfo]
     ) -> Optional[list[PluginFileInfo]]:
         """
-        Anropas med de filer användaren markerat, precis innan export.
-        Returnera None för att inte påverka urvalet, eller en ny
-        (filtrerad/omordnad) lista. Får INTE skriva/radera filer här.
+        Called with the user's checked files right before export.
+        Return None to keep selection as-is, or return a new filtered/reordered
+        list. Must NOT write or delete files on disk here.
         """
         return None
 
-    # --- Export-fasen ---
+    # --- Export Phase ---
 
     def get_exporters(self) -> dict[str, Callable]:
         """
-        Registrera egna exportformat: {"formatnamn": exportfunktion}.
-        "formatnamn" dyker upp i AIDE:s format-väljare.
-        Se signatur för exportfunktionen i avsnitt 5.
+        Register custom export formats: {"format_name": exporter_callable}.
+        "format_name" appears in AIDE's export format dropdown.
         """
         return {}
 ```
 
-**Namnen `markdown`, `text` och `json` är reserverade** (AIDE:s
-inbyggda format). Om din plugin registrerar ett format med något av
-de namnen ignoreras det och en varning loggas.
+**Reserved format names:** `markdown`, `text`, `tree`, and `json` are
+built into AIDE. If a plugin attempts to register any of those names, AIDE
+logs a warning and skips it.
 
 ---
 
-## 4. Minimalt exempel
+## 4. Minimal Example
 
 ```python
 # plugins/hello_plugin/main_plugin.py
@@ -153,129 +186,231 @@ class HelloPlugin(AIDEPlugin):
         return "Hello Plugin"
 
     def on_scan_complete(self, files: list[PluginFileInfo]) -> None:
-        print(f"[Hello Plugin] Skanningen hittade {len(files)} filer.")
+        print(f"[Hello Plugin] Scan discovered {len(files)} files.")
 ```
 
-Det räcker för att pluginet ska upptäckas, laddas och köras vid nästa
-skanning. Lägg mappen `hello_plugin/` i AIDE:s `plugins/`-katalog och
-starta om AIDE.
+Drop `hello_plugin/` into `plugins/` and start AIDE. No extra setup is
+needed.
 
-> **Import-sökväg:** `from core.plugin_base import ...` fungerar
-> eftersom din plugin körs med AIDE:s projektrot på Pythons
-> sökväg — precis som vilken annan modul i AIDE som helst. Du behöver
-> inte kopiera in `plugin_base.py` själv.
+> **Import path:** `from core.plugin_base import ...` works out of the box
+> because AIDE runs plugins with the application root on `sys.path`.
 
 ---
 
-## 5. Bygga ett eget exportformat
+## 5. Declarative Plugin Settings (API v2)
 
-Detta är den vanligaste typen av plugin: ett nytt sätt att paketera
-de markerade filerna.
+Instead of building custom Tkinter windows per plugin, API v2 lets your
+plugin return a declarative schema from `get_settings_schema()`. AIDE
+automatically:
+
+- Renders native, themed controls in **Plugin Settings** (and auto-selects
+  your plugin when its export format is active).
+- Validates and type-coerces all values against your schema.
+- Persists settings atomically in the user's config directory
+  (`%APPDATA%/AIDE/plugins/<plugin_id>.json` on Windows,
+  `~/.config/aide/plugins/<plugin_id>.json` on Linux/macOS)—so settings
+  survive `.gbp` runtime cleanups and AIDE upgrades.
+- Passes the merged, validated dictionary into `configure(values)` on
+  startup and immediately when the user saves changes.
+
+### Supported Field Types (`"type"`)
+
+| Type | Python Value | UI Control | Extra Schema Keys |
+| :--- | :--- | :--- | :--- |
+| `"switch"` | `bool` | Toggle switch | `default` (`bool`) |
+| `"text"` | `str` | Single-line text entry | `default` (`str`) |
+| `"number"` | `int` or `float` | Numeric entry (clamped) | `default`, `min`, `max`, `number_type` (`"int"` / `"float"`) |
+| `"choice"` | `str` | Dropdown menu | `default`, `options`, optional `dynamic_source` |
+| `"multichoice"` | `list[str]` | Checkbox group | `default`, `options`, optional `dynamic_source` |
+| `"file"` | `str` | Path entry + file dialog | `default` |
+| `"dir"` | `str` | Path entry + folder dialog | `default` |
+| `"list"` | `list[str]` | Comma-separated entry | `default` (`list[str]`) |
+| `"info"` | *(not saved)* | Read-only info banner | `label` or `help` |
+
+Both `label` and `help` accept either a plain string or a localized
+dictionary (`{"en": "...", "sv": "..."}`).
+
+### Complete Settings Example (Including `dynamic_source`)
 
 ```python
-def mitt_exportformat(
+from typing import Any
+from core.plugin_base import AIDEPlugin
+
+
+class ConfigurableExporterPlugin(AIDEPlugin):
+
+    def __init__(self) -> None:
+        self._include_assets = True
+        self._margin_mm = 20
+        self._selected_dirs: list[str] = []
+
+    @property
+    def plugin_name(self) -> str:
+        return "Configurable Exporter"
+
+    def get_settings_schema(self) -> list[dict[str, Any]]:
+        return [
+            {
+                "key": "info_banner",
+                "type": "info",
+                "label": {
+                    "en": "Configure export behavior below. Settings are saved automatically.",
+                    "sv": "Konfigurera exportbeteende nedan. Inställningar sparas automatiskt.",
+                },
+            },
+            {
+                "key": "include_assets",
+                "type": "switch",
+                "label": {"en": "Bundle static assets", "sv": "Baka in statiska resurser"},
+                "default": True,
+            },
+            {
+                "key": "margin_mm",
+                "type": "number",
+                "label": {"en": "Page margin (mm)", "sv": "Sidmarginal (mm)"},
+                "default": 20,
+                "min": 5,
+                "max": 50,
+            },
+            {
+                "key": "extra_dirs",
+                "type": "multichoice",
+                "label": {"en": "Extra source folders", "sv": "Extra källmappar"},
+                "default": [],
+                "dynamic_source": "top_level_dirs",
+                "help": {
+                    "en": "Populated dynamically from the currently scanned source roots.",
+                    "sv": "Fylls i dynamiskt från aktuella skannade källmappar.",
+                },
+            },
+        ]
+
+    def get_dynamic_options(
+        self, source_key: str, context: dict[str, Any]
+    ) -> list[dict[str, Any]]:
+        if source_key == "top_level_dirs":
+            import os
+            roots = context.get("source_roots") or []
+            dirs = sorted({
+                entry
+                for root in roots if os.path.isdir(root)
+                for entry in os.listdir(root)
+                if not entry.startswith(".") and os.path.isdir(os.path.join(root, entry))
+            })
+            return [{"value": d, "label": f"{d}/"} for d in dirs]
+        return []
+
+    def configure(self, values: dict[str, Any]) -> None:
+        self._include_assets = bool(values.get("include_assets", True))
+        self._margin_mm = int(values.get("margin_mm", 20))
+        self._selected_dirs = list(values.get("extra_dirs") or [])
+```
+
+---
+
+## 6. Building a Custom Exporter
+
+The most common plugin type registers a new export format via
+`get_exporters()`:
+
+```python
+from core.security import ConflictStrategy, ensure_within_export_dir, resolve_target_path
+
+
+def my_exporter(
     project_name: str,
     source_roots: list[str],
     included_files: list[PluginFileInfo],
     export_dir: str,
-    conflict_strategy,   # se avsnitt 6
-    log_callback,        # Callable[[str], None] — skriv till AIDE:s logg
+    conflict_strategy: ConflictStrategy,
+    log_callback,        # Callable[[str], None] — writes to AIDE's UI log
 ) -> str | None:
     """
-    Bygg och skriv ditt paket. Returnera den skrivna sökvägen,
-    eller None om inget skrevs (t.ex. vid "hoppa över"-konflikt).
+    Build and write your package inside `export_dir`.
+    Return the written file/directory path, or None if skipped or failed.
     """
-    ...
+    target = ensure_within_export_dir(export_dir, f"{project_name}.custom")
+    resolved = resolve_target_path(target, conflict_strategy)
+    if resolved is None:
+        log_callback(f"Skipped existing file: {target}")
+        return None
+
+    # Write output to `resolved` ...
+    log_callback(f"Custom export created: {resolved}")
+    return resolved
 ```
 
-Registrera den i din plugin:
+Register it in your plugin class:
 
 ```python
-class MittPlugin(AIDEPlugin):
+class MyPlugin(AIDEPlugin):
     @property
     def plugin_name(self) -> str:
-        return "Mitt Plugin"
+        return "My Plugin"
 
     def get_exporters(self):
-        return {"mitt_format": mitt_exportformat}
+        return {"custom": my_exporter}
 ```
 
-`"mitt_format"` dyker nu upp som ett valbart alternativ i AIDE:s
-exportformat-väljare i huvudfönstret.
+### Included Reference Implementations
 
-### Fullständigt, körbart exempel
-
-AIDE levereras med `plugins/example_plugin/main_plugin.py` som en
-referensimplementation — den visar alla fyra hooks i praktiken
-(omklassificering av en filändelse, loggning vid skanning,
-storleksfiltrering före export, och ett eget litet exportformat kallat
-`"shout"`). Läs den filen som ett komplett, testat exempel att kopiera
-och bygga vidare på.
+AIDE ships with several real plugins you can inspect and copy from:
+- `plugins/example_plugin/main_plugin.py` — demonstrates all four lifecycle/phase hooks.
+- `plugins/md2pdf_export/main_plugin.py` — Markdown-to-PDF exporter using API v2 settings (`choice` and `number`).
+- `plugins/exe_builder/main_plugin.py` & `plugins/gbp_packager/main_plugin.py` — advanced builders using `dynamic_source="top_level_dirs"`, `list`, `file`, and `switch` fields.
 
 ---
 
-## 6. Säkerhetsregler för plugins
+## 7. Security Rules for Plugins
 
-AIDE:s grundprincip är att aldrig radera eller skriva över filer
-automatiskt (se AIDE:s README, avsnitt "Vad AIDE är"). Din plugin
-måste följa samma princip:
+AIDE's core principle is that it **never deletes or overwrites user files
+automatically**. Your plugin must uphold the same guarantees:
 
-1. **Skriv aldrig utanför `export_dir`.** Bygg alltid din målsökväg
-   inom den mapp AIDE skickar in.
-2. **Respektera `conflict_strategy`.** Det är ett `ConflictStrategy`-
-   objekt med tre möjliga lägen: skriv över, skapa ny version, eller
-   hoppa över. Din exportfunktion ansvarar själv för att hantera det
-   fall att målfilen redan finns — annars riskerar du att tysta
-   skriva över användarens data.
-3. **Rör aldrig `file_info.absolute_path` destruktivt.** Du får läsa
-   från källfilerna, men aldrig radera, flytta eller skriva till dem.
-4. **Krascha aldrig tyst.** Om något går fel, skriv till
-   `log_callback(...)` och returnera `None` istället för att låta ett
-   undantag brisera ut — AIDE fångar oväntade undantag defensivt, men
-   ett tydligt loggmeddelande är mycket mer användbart för
-   slutanvändaren än en stacktrace.
-5. **Anta aldrig att du är den enda pluginet.** Flera plugins kan vara
-   installerade samtidigt. `on_classify` använder första
-   icke-`None`-svaret; skriv din hook så att den bara reagerar på
-   filtyper/mönster du faktiskt känner igen.
+1. **Never write outside `export_dir`.** Always validate target paths with
+   `core.security.ensure_within_export_dir(export_dir, relative_target)`.
+2. **Respect `conflict_strategy`.** Use
+   `core.security.resolve_target_path(target, conflict_strategy)` so user
+   choices (`OVERWRITE`, `NEW_VERSION`, `SKIP`) are honored consistently.
+3. **Never modify or delete source files (`file_info.absolute_path`).**
+   Source files are strictly read-only.
+4. **Never leak sensitive files into bundles.** Respect `file_info.is_sensitive`
+   (and `core.classifier.match_sensitive()` if scanning extra directories).
+5. **Log errors instead of crashing silently.** Report problems via
+   `log_callback(...)` and return `None` when an export cannot complete.
+6. **Never assume you are the only active plugin.** Multiple plugins may be
+   loaded simultaneously.
 
 ---
 
-## 7. Testa din plugin fristående
+## 8. Standalone Testing
 
-Du behöver inte hela AIDE-applikationen för att testa kontraktet:
+You can test your plugin's loading, settings validation, and hooks without
+launching the GUI:
 
 ```python
+from core.plugin_base import PluginFileInfo
 from core.plugin_loader import discover_plugins
+from core.plugin_settings import validate_and_merge_settings
 
 plugins = discover_plugins("./plugins")
-assert "Mitt Plugin" in plugins
+assert "My Plugin" in plugins
 
-plugin = plugins["Mitt Plugin"]
-plugin.initialize()
-# ... anropa hooks direkt med egenhändigt konstruerade PluginFileInfo-objekt
+plugin = plugins["My Plugin"]
+merged = validate_and_merge_settings(plugin.get_settings_schema(), {"margin_mm": 15})
+plugin.configure(merged)
 ```
 
-Se `tests/test_plugin_loader.py` i AIDE-projektet för fler exempel på
-hur pluginladdningen kan testas isolerat, inklusive hur en trasig
-plugin hanteras utan att krascha resten.
+See `tests/test_plugin_loader.py` and `tests/test_plugin_settings.py` for
+complete unit test examples.
 
 ---
 
-## 8. Checklista innan leverans
+## 9. Pre-Release Checklist
 
-- [ ] `plugin_name` är unikt och beskrivande.
-- [ ] Inga skriv-/raderingsoperationer sker utanför `export_dir`.
-- [ ] `conflict_strategy` hanteras korrekt i alla egna exportfunktioner.
-- [ ] Inga oväntade undantag läcker ut okontrollerat — fel loggas via
-      `log_callback` där det är relevant.
-- [ ] Pluginet fungerar även om det är det enda pluginet installerat
-      OCH om flera andra plugins är installerade samtidigt.
-- [ ] Testat mot `core.plugin_loader.discover_plugins(...)` fristående,
-      utan att starta hela GUI:t.
-
----
-
-Lycka till! Kontraktet ovan (`AIDEPlugin` + `PluginFileInfo`) är allt
-du behöver — resten av AIDE:s interna implementation kan ändras fritt
-utan att din plugin går sönder, så länge du håller dig till det.
+- [ ] `plugin_name` is unique and descriptive.
+- [ ] All file writes are constrained to `export_dir` via `ensure_within_export_dir()`.
+- [ ] `conflict_strategy` is respected via `resolve_target_path()`.
+- [ ] Sensitive files (`is_sensitive`) are never silently bundled into exports.
+- [ ] All `get_settings_schema()` fields declare explicit types and valid defaults.
+- [ ] `configure()` handles any valid schema dictionary safely without raising.
+- [ ] Tested standalone via `discover_plugins()` and `validate_and_merge_settings()`.
