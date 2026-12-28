@@ -139,15 +139,16 @@ That is part of what open source makes possible.
 
 ## Where to Find AIDE
 
-The **source code** is available in this repository.
-
-A packaged **Windows executable** is available as a ZIP archive through the project's **Releases**.
+* **Overview & Introduction:** [A.I.D.E. Project Page](https://thehumaninthemiddle.github.io/aide.html)
+* **Documentation:** [A.I.D.E. User Manual](https://thehumaninthemiddle.github.io/manuals/AIDE_User_Manual.html) (also bundled offline in the release package)
+* **Source Code:** Available directly in this repository (supports both Windows and Linux, including headless CLI export).
+* **Prebuilt Releases:** Packaged executables and bundled `.gbp` plugins are available through the project's **Releases**.
 
 The source and the released executable represent the same project from two different perspectives:
 
 **one for those who want to use it, and one for those who want to look inside.**
 
-For technical details about the implementation, see `AIDE Code.md`.
+For technical details about the implementation, see `AIDE/docs/AIDE_Code.md`.
 
 ---
 
