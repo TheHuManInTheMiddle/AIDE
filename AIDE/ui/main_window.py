@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import os
 import queue
+import sys
 import threading
 import tkinter as tk
 from datetime import datetime
@@ -92,11 +93,19 @@ class MainWindow(ctk.CTk):
         self.minsize(960, 620)
         self.configure(fg_color=theme.COLOR_BG_MAIN)
         ico_path = PathCore.get_absolute_path("assets", "aide.ico")
-        if os.path.isfile(ico_path):
+        png_path = PathCore.get_absolute_path("assets", "aide.png")
+        if sys.platform == "win32" and os.path.isfile(ico_path):
             try:
                 self.iconbitmap(ico_path)
             except Exception:
                 pass
+        elif os.path.isfile(png_path):
+            try:
+                self._icon_img = tk.PhotoImage(file=png_path)
+                self.iconphoto(True, self._icon_img)
+            except Exception:
+                pass
+
 
         self.source_roots: list[str] = []
 
