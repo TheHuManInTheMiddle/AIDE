@@ -83,11 +83,7 @@ class SettingsWindow(ctk.CTkToplevel):
         # fönstret (inte i den scrollbara ytan) — den reserverar sin
         # plats innan resten av innehållet läggs till, så Spara/Avbryt
         # alltid syns oavsett hur mycket annat innehåll fönstret får
-        # (t.ex. fler genvägar i en framtida version). Tidigare låg allt
-        # i en enda ej-scrollbar CTkFrame med fast fönsterhöjd, vilket
-        # gjorde att knapparna helt enkelt hamnade utanför synligt
-        # område när genvägssektionen lades till — knapparna fanns i
-        # koden men gick aldrig att nå.
+        # (t.ex. fler genvägar i en framtida version).
         btn_frame = ctk.CTkFrame(self, fg_color="transparent")
         btn_frame.pack(fill="x", padx=16, pady=(8, 12), side="bottom")
         ctk.CTkButton(
@@ -151,14 +147,9 @@ class SettingsWindow(ctk.CTkToplevel):
 
         # Dynamiskt: kommer från MainWindow:s faktiska plugin-register
         # (_available_export_formats()), inte en hårdkodad lista här —
-        # så nya exportformat från plugins (zip, pdf, report, och vad
-        # Gemini än hittar på framöver) dyker upp automatiskt utan att
-        # den här filen behöver ändras varje gång.
+        # så nya exportformat från plugins dyker upp automatiskt.
         format_values = list(available_formats) if available_formats else ["markdown", "text", "tree", "json"]
         if settings.default_export_format not in format_values:
-            # Ett tidigare sparat format vars plugin inte är installerad
-            # just nu (eller är avstängd) — visa det ändå istället för
-            # att tyst byta bort användarens val i bakgrunden.
             format_values = [settings.default_export_format] + format_values
 
         format_menu = ctk.CTkOptionMenu(
@@ -168,10 +159,6 @@ class SettingsWindow(ctk.CTkToplevel):
         )
         format_menu.set(settings.default_export_format)
         format_menu.pack(padx=16, pady=(0, 2), fill="x")
-
-        label(self.localizer.get_text("settings_default_export_dir"))
-        self.export_dir_var = tk.StringVar(value=settings.default_export_dir)
-        entry(self.export_dir_var)
 
         switch_frame = ctk.CTkFrame(frame, fg_color="transparent")
         switch_frame.pack(fill="x", padx=16, pady=(16, 4))
@@ -263,7 +250,6 @@ class SettingsWindow(ctk.CTkToplevel):
         self.settings.ignore_files = split_csv(self.ignore_files_var.get())
         self.settings.sensitive_patterns = split_csv(self.sensitive_var.get())
         self.settings.default_export_format = self.export_format_var.get()
-        self.settings.default_export_dir = self.export_dir_var.get().strip()
         self.settings.show_binary_files = self.show_binary_var.get()
         self.settings.show_hidden_files = self.show_hidden_var.get()
         self.settings.default_checkbox_state = self.default_checkbox_var.get()

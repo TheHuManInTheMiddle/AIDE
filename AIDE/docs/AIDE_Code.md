@@ -8,7 +8,7 @@ SOURCE FOLDER(S):
 AIDE
 
 FILES:
-48
+53
 
 STRUCTURE:
 
@@ -28,13 +28,16 @@ AIDE/
 │   ├── path_core.py
 │   ├── plugin_base.py
 │   ├── plugin_loader.py
-│   ├── plugin_registration.py
 │   ├── plugin_settings.py
 │   ├── report_writer.py
 │   ├── scanner.py
 │   ├── security.py
 │   ├── settings.py
 │   └── tree_renderer.py
+├── docs/
+│   ├── AIDE_Code.md
+│   ├── PLUGIN_GUIDE.md
+│   └── README Ett Claude-perspektiv(Claude).md
 ├── exporters/
 │   ├── __init__.py
 │   ├── json_exporter.py
@@ -50,7 +53,11 @@ AIDE/
 │   │   └── main_plugin.py
 │   ├── gbp_packager/
 │   │   └── main_plugin.py
+│   ├── linux_builder/
+│   │   └── main_plugin.py
 │   ├── md2pdf_export/
+│   │   └── main_plugin.py
+│   ├── pdf_export/
 │   │   └── main_plugin.py
 │   └── zip_export/
 │       └── main_plugin.py
@@ -72,7 +79,8 @@ AIDE/
 │   ├── scan_panel.py
 │   ├── settings_window.py
 │   └── theme.py
-└── main.py
+├── main.py
+└── requirements.txt
 
 ==================================================
 FILE: main.py
@@ -82,45 +90,36 @@ TYPE: Kod
 ```python
 #!/usr/bin/env python3
 """
-AIDE – AI Development Export tool
-Startpunkt för applikationen.
+AIDE – AI Development Export tool (Windows & Linux Desktop + CLI)
 
-Två körlägen:
+Tre körlägen:
 
 1. GUI (normalfallet, single-instance):
 
        python main.py
 
-   eller, som kompilerad .exe:
+   eller som kompilerad binär (AIDE.exe / aide). Endast en GUI-instans
+   tillåts åt gången så samtidiga fönster inte krockar i AIDE Box/,
+   plugins/*/temp/ eller settings.json. På Windows lyfts ett redan
+   öppet fönster fram automatiskt.
 
-       AIDE.exe
-
-   Endast en GUI-instans tillåts åt gången så att samtidiga fönster
-   inte krockar i AIDE Box/, plugins/*/temp/ eller settings.json.
-   Om en instans redan körs lyfts det befintliga fönstret fram och
-   den nya processen avslutas.
-
-2. Headless (för anrop utifrån, t.ex. GameBridge-pluginet):
+2. Headless rapportskrivning (för GameBridge-pluginet):
 
        python main.py --create-report --input rapport.md --export-dir "AIDE Box/report"
 
-   eller, som kompilerad .exe:
+3. Headless CLI-export (snabb export i terminalen på Windows & Linux):
 
-       AIDE.exe --create-report --input rapport.md --export-dir "AIDE Box/report"
-
-   Ingen GUI startas i headless-läge — funktionen körs, den skrivna
-   sökvägen skrivs ut på stdout, och processen avslutas med
-   exitkod 0 (lyckades) eller 1 (misslyckades). Headless-läget
-   omfattas INTE av single-instance-spärren så GameBridge kan skapa
-   rapporter även när GUI:t är öppet.
+       python main.py -s /sökväg/till/projekt -f markdown
 """
 
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import os
 import sys
 import tempfile
+from typing import Callable
 
 
 class _SingleInstanceGuard:
@@ -146,7 +145,6 @@ class _SingleInstanceGuard:
             handle = kernel32.CreateMutexW(None, False, f"Local\\{self._name}")
             last_error = kernel32.GetLastError()
             if not handle:
-                # Om OS av någon anledning nekar mutex-skapande, blockera inte start
                 return True
             self._handle = handle
             if last_error == 183:  # ERROR_ALREADY_EXISTS
@@ -213,7 +211,7 @@ def _focus_existing_window_win32() -> None:
                 if user32.IsIconic(hwnd):
                     user32.ShowWindow(hwnd, sw_restore)
                 user32.SetForegroundWindow(hwnd)
-                return False  # hittat, avbryt uppräkningen
+                return False
             return True
 
         user32.EnumWindows(enum_windows_proc(_callback), 0)
@@ -223,12 +221,8 @@ def _focus_existing_window_win32() -> None:
 
 def _run_headless_create_report(args: argparse.Namespace) -> int:
     """
-    Kör create_report() utan GUI.
-
-    Returnerar en processavslutningskod (0 = lyckades, 1 =
-    misslyckades) så en anropande process — t.ex. en GameBridge-
-    adapter via subprocess.run(...) — kan avgöra om det gick bra
-    utan att behöva tolka loggtext.
+    Kör create_report() utan GUI (för GameBridge-pluginet).
+    Skriver exakt målsökväg till stdout och avslutar med 0 eller 1.
     """
     from core.report_writer import create_report
     from core.security import ConflictStrategy
@@ -261,9 +255,156 @@ def _run_headless_create_report(args: argparse.Namespace) -> int:
     if written_path is None:
         return 1
 
-    # Skrivs till stdout (inte stderr) med avsikt: den anropande
-    # processen kan läsa av EXAKT skriven sökväg utan att behöva
-    # parsa loggrader, bara läsa stdout rakt av.
+    print(written_path)
+    return 0
+
+
+def _run_cli_export(args: argparse.Namespace) -> int:
+    """Kör full skanning och export utan GUI via -s/--source."""
+    from core.classifier import CATEGORY_UNKNOWN
+    from core.path_core import PathCore
+    from core.plugin_base import PluginFileInfo
+    from core.plugin_loader import discover_plugins
+    from core.scanner import ScannedFile, scan_sources
+    from core.security import ConflictStrategy, sanitize_filename
+    from core.settings import load_settings
+    from exporters.json_exporter import export_json_manifest
+    from exporters.markdown_exporter import export_markdown
+    from exporters.text_exporter import export_text
+    from exporters.tree_exporter import export_tree
+
+    def _to_info(f: ScannedFile) -> PluginFileInfo:
+        return PluginFileInfo(
+            relative_path=f.relative_path,
+            absolute_path=f.absolute_path,
+            filename=f.filename,
+            extension=f.extension,
+            category=f.category,
+            size_bytes=f.size_bytes,
+            is_sensitive=f.is_sensitive,
+            is_binary=f.is_binary,
+        )
+
+    settings = load_settings()
+    fmt = (args.format or settings.default_export_format or "markdown").strip().lower()
+    source_roots = [os.path.abspath(s) for s in args.source]
+
+    for root in source_roots:
+        if not os.path.isdir(root):
+            print(f"[AIDE-FEL] Källmappen finns inte: {root}", file=sys.stderr)
+            return 1
+
+    project_name = (
+        args.project_name
+        or os.path.basename(source_roots[0].rstrip("/\\"))
+        or "AIDE_Project"
+    )
+    safe_name = sanitize_filename(project_name)
+
+    if args.export_dir:
+        export_dir = os.path.abspath(args.export_dir)
+    else:
+        sub = {"markdown": "md", "text": "text", "tree": "tree", "json": "scan"}.get(fmt, fmt)
+        export_dir = PathCore.get_absolute_path("AIDE Box", sub)
+        os.makedirs(export_dir, exist_ok=True)
+
+    strategy = {
+        "overwrite": ConflictStrategy.OVERWRITE,
+        "new_version": ConflictStrategy.NEW_VERSION,
+        "skip": ConflictStrategy.SKIP,
+    }[args.conflict]
+
+    log = lambda msg: print(f"[AIDE] {msg}", file=sys.stderr)
+
+    plugins = {}
+    plugin_exporters: dict[str, Callable] = {}
+    if not args.no_plugins:
+        plugins = discover_plugins(PathCore.get_plugins_root(), log_callback=log)
+        for plugin in plugins.values():
+            try:
+                for p_fmt, fn in (plugin.get_exporters() or {}).items():
+                    if p_fmt not in ("markdown", "text", "tree", "json"):
+                        plugin_exporters[p_fmt.lower()] = fn
+            except Exception as exc:
+                log(f"⚠ Plugin '{plugin.plugin_name}' fel i get_exporters(): {exc}")
+
+    scan_res = scan_sources(
+        source_roots=source_roots,
+        ignore_dirs=set(settings.ignore_dirs),
+        ignore_files=set(settings.ignore_files),
+        sensitive_patterns=settings.sensitive_patterns,
+        show_hidden=args.include_hidden or settings.show_hidden_files,
+        show_binary=True,
+    )
+
+    for f in scan_res.files:
+        if f.category == CATEGORY_UNKNOWN and plugins:
+            info = _to_info(f)
+            for plugin in plugins.values():
+                try:
+                    res = plugin.on_classify(info)
+                    if res:
+                        f.category = res.get("category", f.category)
+                        f.language = res.get("language", f.language)
+                        f.is_sensitive = res.get("is_sensitive", f.is_sensitive)
+                        break
+                except Exception:
+                    continue
+
+    included: list[ScannedFile] = []
+    for f in scan_res.files:
+        if f.is_sensitive and not args.include_sensitive:
+            log(f"⚠ Hoppar över känslig fil: {f.relative_path}")
+            continue
+        if f.is_binary and not args.include_binary:
+            continue
+        if args.filter and not fnmatch.fnmatch(f.relative_path, args.filter):
+            continue
+        f.included = True
+        included.append(f)
+
+    if not included:
+        log("⚠ Inga filer matchade urvalet.")
+        return 1
+
+    written_path: str | None = None
+    if fmt == "markdown":
+        written_path = export_markdown(
+            project_name, source_roots, included, export_dir,
+            filename=f"{safe_name}.md", conflict_strategy=strategy, log_callback=log,
+        )
+    elif fmt == "text":
+        written_path = export_text(
+            project_name, source_roots, included, export_dir,
+            filename=f"{safe_name}.txt", conflict_strategy=strategy, log_callback=log,
+        )
+    elif fmt == "tree":
+        written_path = export_tree(
+            project_name, source_roots, included, export_dir,
+            filename=f"{safe_name}_tree.md", conflict_strategy=strategy, log_callback=log,
+        )
+    elif fmt == "json":
+        written_path = export_json_manifest(
+            project_name, source_roots, included, export_dir,
+            filename=f"{safe_name}_manifest.json", conflict_strategy=strategy, log_callback=log,
+        )
+    elif fmt in plugin_exporters:
+        written_path = plugin_exporters[fmt](
+            project_name, source_roots, [_to_info(f) for f in included],
+            export_dir, strategy, log,
+        )
+    else:
+        log(f"⚠ Okänt format '{fmt}'.")
+        return 1
+
+    for plugin in plugins.values():
+        try:
+            plugin.shutdown()
+        except Exception:
+            pass
+
+    if written_path is None:
+        return 1
     print(written_path)
     return 0
 
@@ -273,27 +414,41 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         prog="AIDE",
         description="AIDE – AI Development Export tool",
     )
+    # Headless rapportläge (GameBridge)
     parser.add_argument(
         "--create-report", action="store_true",
         help="Headless-läge: skriv en AI-genererad rapport och avsluta (ingen GUI).",
     )
     parser.add_argument(
         "--input", default=None,
-        help="Sökväg till en fil med rapportinnehållet (Markdown). "
-             "Utelämnas för att läsa innehållet från stdin istället.",
+        help="Sökväg till en fil med rapportinnehållet (Markdown). Utelämnas för stdin.",
+    )
+    # CLI-exportläge
+    parser.add_argument(
+        "-s", "--source", action="append", default=None,
+        help="Källmapp för CLI-export (kan anges flera gånger).",
     )
     parser.add_argument(
-        "--export-dir", default=None,
-        help='Exportmapp rapporten ska skrivas till (t.ex. "AIDE Box/report").',
+        "-f", "--format", default=None,
+        help="Exportformat (markdown, text, tree, json, zip, gbp, md2pdf).",
     )
     parser.add_argument(
-        "--project-name", default=None,
-        help="Valfritt projektnamn för rapportens rubrikrad.",
+        "-o", "--export-dir", default=None,
+        help='Målmapp för exporten (t.ex. "AIDE Box/report").',
+    )
+    parser.add_argument(
+        "-n", "--project-name", default=None,
+        help="Valfritt projektnamn.",
     )
     parser.add_argument(
         "--conflict", choices=["overwrite", "new_version", "skip"], default="new_version",
-        help="Konfliktstrategi om rapporten redan finns (standard: new_version).",
+        help="Konfliktstrategi om målfilen redan finns (standard: new_version).",
     )
+    parser.add_argument("--include-hidden", action="store_true")
+    parser.add_argument("--include-binary", action="store_true")
+    parser.add_argument("--include-sensitive", action="store_true")
+    parser.add_argument("--filter", default=None)
+    parser.add_argument("--no-plugins", action="store_true")
     return parser
 
 
@@ -307,6 +462,9 @@ def main() -> int:
             return 1
         return _run_headless_create_report(args)
 
+    if args.source:
+        return _run_cli_export(args)
+
     # Single-instance-spärr enbart för GUI-läget.
     guard = _SingleInstanceGuard()
     if not guard.acquire():
@@ -315,9 +473,6 @@ def main() -> int:
         return 0
 
     try:
-        # Normalfallet: starta GUI. Importeras här inne, inte på
-        # modulnivå — headless-läget ska aldrig behöva initiera
-        # tkinter/customtkinter bara för att skriva en rapportfil.
         from ui.main_window import MainWindow
 
         app = MainWindow()
@@ -330,6 +485,22 @@ def main() -> int:
 
 if __name__ == "__main__":
     sys.exit(main())
+
+```
+
+==================================================
+FILE: requirements.txt
+TYPE: Text
+==================================================
+
+```
+# AIDE:s körtidslogik (core/, exporters/) använder endast Pythons
+# standardbibliotek. Gränssnittet är byggt med CustomTkinter för att
+# visuellt matcha syskonverktyget G.A.M.E. B.R.I.D.G.E.
+customtkinter>=5.2.0
+
+# Nedanstående behövs endast för att köra testsviten under utveckling.
+pytest>=8.0.0
 
 ```
 
@@ -632,13 +803,13 @@ Den permanenta plugin-mappen hålls ren — .gbp-filen är källan,
 temp/ är bara en extraherad arbetskopia som kan raderas och
 återskapas fritt utan att något går förlorat.
 
-SÄKERHET: skyddar mot ZIP path traversal (samma försiktighetsprincip
-som AIDE:s egen ensure_within_export_dir i core/security.py, fast
-här för INKOMMANDE data istället för utgående export). Ett trasigt
-eller ogiltigt .gbp-paket kraschar aldrig AIDE:s uppstart (avsnitt 27
-i originalspecen) — felet bubblar upp som ett vanligt undantag som
-plugin_loader.py fångar och loggar, exakt som en trasig main_plugin.py
-redan hanteras idag.
+SÄKERHET: skyddar mot ZIP path traversal och orimliga arkivstorlekar
+(samma försiktighetsprincip som AIDE:s egen ensure_within_export_dir i
+core/security.py, fast här för INKOMMANDE data istället för utgående
+export). Ett trasigt eller ogiltigt .gbp-paket kraschar aldrig AIDE:s
+uppstart (avsnitt 27 i originalspecen) — felet bubblar upp som ett
+vanligt undantag som plugin_loader.py fångar och loggar, exakt som en
+trasig main_plugin.py redan hanteras idag.
 """
 
 from __future__ import annotations
@@ -647,6 +818,9 @@ import os
 import shutil
 import sys
 import zipfile
+
+MAX_GBP_ENTRIES = 10_000
+MAX_GBP_UNCOMPRESSED_BYTES = 250 * 1024 * 1024  # 250 MB
 
 
 class GbpRuntime:
@@ -745,10 +919,28 @@ class GbpRuntime:
 
         try:
             with zipfile.ZipFile(gbp_path, "r") as archive:
-                # Skydd mot ZIP path traversal.
+                members = archive.infolist()
+
+                if len(members) > MAX_GBP_ENTRIES:
+                    raise ValueError(
+                        f"GBP-paketet innehåller för många poster ({len(members)} > {MAX_GBP_ENTRIES})"
+                    )
+
+                total_uncompressed = 0
                 temp_root = os.path.realpath(temp_dir)
 
-                for member in archive.infolist():
+                for member in members:
+                    if member.file_size < 0:
+                        raise ValueError(
+                            f"Ogiltig filstorlek i GBP-paketet: {member.filename}"
+                        )
+                    total_uncompressed += member.file_size
+                    if total_uncompressed > MAX_GBP_UNCOMPRESSED_BYTES:
+                        raise ValueError(
+                            f"GBP-paketet överskrider max uppackad storlek ({MAX_GBP_UNCOMPRESSED_BYTES} bytes)"
+                        )
+
+                    # Skydd mot ZIP path traversal.
                     member_path = os.path.realpath(
                         os.path.join(temp_dir, member.filename)
                     )
@@ -1894,86 +2086,6 @@ def discover_plugins(
 ```
 
 ==================================================
-FILE: core/plugin_registration.py
-TYPE: Kod
-==================================================
-
-```python
-"""
-core/plugin_registration.py
-
-Skriver en liten lokal registreringsfil (AIDE Box/reports/plugin_registration.json)
-som GameBridge-pluginet (AideAdapter) läser för att automatiskt hitta:
-
-  - aide_root      : var AIDE själv är installerad (för boot_or_attach)
-  - aide_scan_dir  : AIDE Box/scan/ — den enda mapp GameBridge/AI får leta i
-
-VIKTIGT — designval: registreringen pekar INTE på ett specifikt projekts
-källrot. Den pekar bara på scan/-katalogen, som är AIDE:s permanenta,
-statiska samlingsplats för ALLA skannade projekts manifest. Det betyder
-att registreringen bara behöver göras EN gång — inte om igen varje gång
-ett nytt projekt scannas.
-
-Varje enskilt manifest i scan/ kan (opt-in) bära sin egen absoluta
-källrot via fältet "source_folders_absolute" (se core/manifest.py).
-GameBridge-adaptern kombinerar alltså:
-
-    aide_scan_dir (från denna fil, statisk)
-        + valt manifest i scan/ (source_folders_absolute + relativ path)
-        = absolut sökväg till en specifik fil
-
-Detta håller AI:ns åtkomst avgränsad till scan/-katalogen istället för
-hela hårddisken — samma säkerhetsprincip som resten av AIDE (avsnitt 13).
-
-Filen skrivs BARA när användaren uttryckligen trycker på knappen
-"Registrera för GameBridge" — aldrig automatiskt vid en vanlig scan.
-"""
-
-from __future__ import annotations
-
-import json
-import os
-from datetime import datetime, timezone
-
-
-def register_for_gamebridge(
-    aide_root: str,
-    log_callback=None,
-) -> str:
-    """
-    Skriver <aide_root>/AIDE Box/reports/plugin_registration.json.
-
-    aide_root: AIDE:s egen installationsrot (mappen med main.py).
-
-    Notera: tar INTE emot source_roots längre — scan/-katalogen är
-    statisk och samlar alla projekt, så ingen per-projekt-registrering
-    behövs.
-    """
-    aide_root_abs = os.path.abspath(aide_root)
-    scan_dir = os.path.join(aide_root_abs, "AIDE Box", "scan")
-
-    reports_dir = os.path.join(aide_root_abs, "AIDE Box", "reports")
-    os.makedirs(reports_dir, exist_ok=True)
-
-    target = os.path.join(reports_dir, "plugin_registration.json")
-
-    data = {
-        "generated_at": datetime.now(timezone.utc).isoformat(),
-        "aide_root": aide_root_abs,
-        "aide_scan_dir": scan_dir,
-    }
-
-    with open(target, "w", encoding="utf-8") as fh:
-        json.dump(data, fh, ensure_ascii=False, indent=2)
-
-    if log_callback:
-        log_callback(f"GameBridge-registrering skapad: {target}")
-
-    return target
-
-```
-
-==================================================
 FILE: core/plugin_settings.py
 TYPE: Kod
 ==================================================
@@ -2757,7 +2869,6 @@ class Settings:
     ignore_files: list = field(default_factory=lambda: sorted(DEFAULT_IGNORE_FILES))
     sensitive_patterns: list = field(default_factory=lambda: list(DEFAULT_SENSITIVE_PATTERNS))
     default_export_format: str = "markdown"  # markdown | text | json
-    default_export_dir: str = ""
     show_binary_files: bool = True
     show_hidden_files: bool = False
     default_checkbox_state: bool = True  # True = markera icke-känsliga filer som standard
@@ -2935,6 +3046,503 @@ TYPE: Kod
 
 ```python
 
+
+```
+
+==================================================
+FILE: docs/AIDE_Code.md
+TYPE: Text
+==================================================
+
+```markdown
+# AIDE_Code.md (Working Placeholder)
+
+> **NOTE:** This file is an intentional placeholder in the working tree to prevent duplicate source code context (and AI context loops) when scanning the repository with A.I.D.E. during development.
+>
+> **Before a release / GitHub push:** Replace the contents of `docs/AIDE_Code.md` with the freshly generated full-project Markdown export from A.I.D.E.
+
+```
+
+==================================================
+FILE: docs/PLUGIN_GUIDE.md
+TYPE: Text
+==================================================
+
+```markdown
+# Building a Plugin for A.I.D.E. (Plugin API v2)
+
+**This guide is completely self-contained.** You do not need access to AIDE's
+full source code to build a working plugin—only this document and the
+two small interface definitions quoted below (`AIDEPlugin` and
+`PluginFileInfo`). If you implement against the contract described here,
+your plugin will work automatically when dropped into any AIDE installation.
+
+---
+
+## 1. What is AIDE?
+
+AIDE (**A**rchive · **I**dentify · **D**etermine · **E**xport) is a local,
+standalone desktop tool that:
+
+1. **Archive** — collects files from one or more selected source folders
+   (recursive directory scanning).
+2. **Identify** — classifies each file (Code, Text, Configuration/Data, Web,
+   Document, Image, Binary, Unknown) and flags potentially sensitive files.
+3. **Determine** — lets the user decide, via tree checkboxes, the exact
+   files (and directory structures) to include in the output.
+4. **Export** — builds a finished package (Markdown/Text/Tree/JSON, or any
+   custom format added by a plugin) into an output folder.
+
+Plugins hook into these four phases—and in **Plugin API v2**, can also
+declare rich settings schemas that AIDE automatically renders in its unified
+**Plugin Settings** dialog.
+
+---
+
+## 2. Where a Plugin Lives
+
+```text
+AIDE/
+└── plugins/
+    └── my_plugin_name/         ← any folder name; no registration file required
+        └── main_plugin.py      ← MUST be named exactly main_plugin.py
+```
+
+AIDE also supports packaged `.gbp` plugins (ZIP archives containing
+`main_plugin.py` and an optional `dependencies/` folder, built using AIDE's
+built-in `gbp` exporter).
+
+At startup, AIDE scans `plugins/`. Every subdirectory containing
+`main_plugin.py` (or a `.gbp` archive) with at least one subclass of
+`AIDEPlugin` is discovered, instantiated, initialized, and configured
+automatically.
+
+A broken plugin (e.g., an import error or crash in `initialize()`) is caught,
+logged, and skipped—it will never crash AIDE or block other plugins from
+loading.
+
+---
+
+## 3. The Contract: `AIDEPlugin` (API v2)
+
+This is the entire public surface area. Your plugin class inherits from
+`AIDEPlugin` and only *must* implement `plugin_name`. Every other method has
+a safe no-op default and can be overridden selectively.
+
+```python
+from abc import ABC, abstractmethod
+from dataclasses import dataclass
+from typing import Any, Callable, Optional
+
+PLUGIN_API_VERSION = 2
+
+
+@dataclass(frozen=True)
+class PluginFileInfo:
+    """Read-only, stable view of a scanned file passed by AIDE to plugins."""
+    relative_path: str      # e.g. "src/core/router.py"
+    absolute_path: str      # full path on disk
+    filename: str           # e.g. "router.py"
+    extension: str          # e.g. ".py" (lowercase, includes leading dot)
+    category: str           # AIDE category, e.g. "Kod", "Text", "Okänd"
+    size_bytes: int
+    is_sensitive: bool      # flagged by AIDE's built-in sensitivity detector
+    is_binary: bool
+
+
+class AIDEPlugin(ABC):
+
+    @property
+    @abstractmethod
+    def plugin_name(self) -> str:
+        """Short, unique display name, e.g. 'My Export Plugin'."""
+        raise NotImplementedError
+
+    @property
+    def plugin_version(self) -> str:
+        return "0.1.0"
+
+    # --- Lifecycle ---
+
+    def initialize(self) -> None:
+        """Called once immediately after AIDE loads the plugin."""
+        pass
+
+    def shutdown(self) -> None:
+        """Called on application exit. Must never raise an exception."""
+        pass
+
+    # --- Declarative Settings (API v2 — optional) ---
+
+    def get_settings_schema(self) -> list[dict[str, Any]]:
+        """
+        Return a list of field definitions rendered in AIDE's unified
+        Plugin Settings window. Return [] if your plugin has no settings.
+        """
+        return []
+
+    def get_dynamic_options(
+        self, source_key: str, context: dict[str, Any]
+    ) -> list[dict[str, Any]] | list[str]:
+        """
+        Called when a schema field defines 'dynamic_source'.
+        `context` contains current scan state:
+          - "source_roots": list[str]
+          - "scanned_files": list[PluginFileInfo]
+          - "included_files": list[PluginFileInfo]
+        """
+        return []
+
+    def configure(self, values: dict[str, Any]) -> None:
+        """
+        Called by AIDE on startup (with saved + schema-validated values)
+        and immediately whenever the user clicks Save in Plugin Settings.
+        """
+        pass
+
+    # --- Identify Phase ---
+
+    def on_classify(self, file_info: PluginFileInfo) -> Optional[dict]:
+        """
+        Called for each file classified as "Okänd" (Unknown) by AIDE's core
+        classifier. Return None to leave unchanged, or a dict:
+            {"category": "...", "language": "...", "is_sensitive": bool}
+        """
+        return None
+
+    # --- Determine Phase ---
+
+    def on_scan_complete(self, files: list[PluginFileInfo]) -> None:
+        """Informational hook after a scan finishes. Return value is ignored."""
+        pass
+
+    def on_before_export(
+        self, files: list[PluginFileInfo]
+    ) -> Optional[list[PluginFileInfo]]:
+        """
+        Called with the user's checked files right before export.
+        Return None to keep selection as-is, or return a new filtered/reordered
+        list. Must NOT write or delete files on disk here.
+        """
+        return None
+
+    # --- Export Phase ---
+
+    def get_exporters(self) -> dict[str, Callable]:
+        """
+        Register custom export formats: {"format_name": exporter_callable}.
+        "format_name" appears in AIDE's export format dropdown.
+        """
+        return {}
+```
+
+**Reserved format names:** `markdown`, `text`, `tree`, and `json` are
+built into AIDE. If a plugin attempts to register any of those names, AIDE
+logs a warning and skips it.
+
+---
+
+## 4. Minimal Example
+
+```python
+# plugins/hello_plugin/main_plugin.py
+
+from core.plugin_base import AIDEPlugin, PluginFileInfo
+
+
+class HelloPlugin(AIDEPlugin):
+
+    @property
+    def plugin_name(self) -> str:
+        return "Hello Plugin"
+
+    def on_scan_complete(self, files: list[PluginFileInfo]) -> None:
+        print(f"[Hello Plugin] Scan discovered {len(files)} files.")
+```
+
+Drop `hello_plugin/` into `plugins/` and start AIDE. No extra setup is
+needed.
+
+> **Import path:** `from core.plugin_base import ...` works out of the box
+> because AIDE runs plugins with the application root on `sys.path`.
+
+---
+
+## 5. Declarative Plugin Settings (API v2)
+
+Instead of building custom Tkinter windows per plugin, API v2 lets your
+plugin return a declarative schema from `get_settings_schema()`. AIDE
+automatically:
+
+- Renders native, themed controls in **Plugin Settings** (and auto-selects
+  your plugin when its export format is active).
+- Validates and type-coerces all values against your schema.
+- Persists settings atomically in the user's config directory
+  (`%APPDATA%/AIDE/plugins/<plugin_id>.json` on Windows,
+  `~/.config/aide/plugins/<plugin_id>.json` on Linux/macOS)—so settings
+  survive `.gbp` runtime cleanups and AIDE upgrades.
+- Passes the merged, validated dictionary into `configure(values)` on
+  startup and immediately when the user saves changes.
+
+### Supported Field Types (`"type"`)
+
+| Type | Python Value | UI Control | Extra Schema Keys |
+| :--- | :--- | :--- | :--- |
+| `"switch"` | `bool` | Toggle switch | `default` (`bool`) |
+| `"text"` | `str` | Single-line text entry | `default` (`str`) |
+| `"number"` | `int` or `float` | Numeric entry (clamped) | `default`, `min`, `max`, `number_type` (`"int"` / `"float"`) |
+| `"choice"` | `str` | Dropdown menu | `default`, `options`, optional `dynamic_source` |
+| `"multichoice"` | `list[str]` | Checkbox group | `default`, `options`, optional `dynamic_source` |
+| `"file"` | `str` | Path entry + file dialog | `default` |
+| `"dir"` | `str` | Path entry + folder dialog | `default` |
+| `"list"` | `list[str]` | Comma-separated entry | `default` (`list[str]`) |
+| `"info"` | *(not saved)* | Read-only info banner | `label` or `help` |
+
+Both `label` and `help` accept either a plain string or a localized
+dictionary (`{"en": "...", "sv": "..."}`).
+
+### Complete Settings Example (Including `dynamic_source`)
+
+```python
+from typing import Any
+from core.plugin_base import AIDEPlugin
+
+
+class ConfigurableExporterPlugin(AIDEPlugin):
+
+    def __init__(self) -> None:
+        self._include_assets = True
+        self._margin_mm = 20
+        self._selected_dirs: list[str] = []
+
+    @property
+    def plugin_name(self) -> str:
+        return "Configurable Exporter"
+
+    def get_settings_schema(self) -> list[dict[str, Any]]:
+        return [
+            {
+                "key": "info_banner",
+                "type": "info",
+                "label": {
+                    "en": "Configure export behavior below. Settings are saved automatically.",
+                    "sv": "Konfigurera exportbeteende nedan. Inställningar sparas automatiskt.",
+                },
+            },
+            {
+                "key": "include_assets",
+                "type": "switch",
+                "label": {"en": "Bundle static assets", "sv": "Baka in statiska resurser"},
+                "default": True,
+            },
+            {
+                "key": "margin_mm",
+                "type": "number",
+                "label": {"en": "Page margin (mm)", "sv": "Sidmarginal (mm)"},
+                "default": 20,
+                "min": 5,
+                "max": 50,
+            },
+            {
+                "key": "extra_dirs",
+                "type": "multichoice",
+                "label": {"en": "Extra source folders", "sv": "Extra källmappar"},
+                "default": [],
+                "dynamic_source": "top_level_dirs",
+                "help": {
+                    "en": "Populated dynamically from the currently scanned source roots.",
+                    "sv": "Fylls i dynamiskt från aktuella skannade källmappar.",
+                },
+            },
+        ]
+
+    def get_dynamic_options(
+        self, source_key: str, context: dict[str, Any]
+    ) -> list[dict[str, Any]]:
+        if source_key == "top_level_dirs":
+            import os
+            roots = context.get("source_roots") or []
+            dirs = sorted({
+                entry
+                for root in roots if os.path.isdir(root)
+                for entry in os.listdir(root)
+                if not entry.startswith(".") and os.path.isdir(os.path.join(root, entry))
+            })
+            return [{"value": d, "label": f"{d}/"} for d in dirs]
+        return []
+
+    def configure(self, values: dict[str, Any]) -> None:
+        self._include_assets = bool(values.get("include_assets", True))
+        self._margin_mm = int(values.get("margin_mm", 20))
+        self._selected_dirs = list(values.get("extra_dirs") or [])
+```
+
+---
+
+## 6. Building a Custom Exporter
+
+The most common plugin type registers a new export format via
+`get_exporters()`:
+
+```python
+from core.security import ConflictStrategy, ensure_within_export_dir, resolve_target_path
+
+
+def my_exporter(
+    project_name: str,
+    source_roots: list[str],
+    included_files: list[PluginFileInfo],
+    export_dir: str,
+    conflict_strategy: ConflictStrategy,
+    log_callback,        # Callable[[str], None] — writes to AIDE's UI log
+) -> str | None:
+    """
+    Build and write your package inside `export_dir`.
+    Return the written file/directory path, or None if skipped or failed.
+    """
+    target = ensure_within_export_dir(export_dir, f"{project_name}.custom")
+    resolved = resolve_target_path(target, conflict_strategy)
+    if resolved is None:
+        log_callback(f"Skipped existing file: {target}")
+        return None
+
+    # Write output to `resolved` ...
+    log_callback(f"Custom export created: {resolved}")
+    return resolved
+```
+
+Register it in your plugin class:
+
+```python
+class MyPlugin(AIDEPlugin):
+    @property
+    def plugin_name(self) -> str:
+        return "My Plugin"
+
+    def get_exporters(self):
+        return {"custom": my_exporter}
+```
+
+### Included Reference Implementations
+
+AIDE ships with several real plugins you can inspect and copy from:
+- `plugins/example_plugin/main_plugin.py` — demonstrates all four lifecycle/phase hooks.
+- `plugins/md2pdf_export/main_plugin.py` — Markdown-to-PDF exporter using API v2 settings (`choice` and `number`).
+- `plugins/exe_builder/main_plugin.py` & `plugins/gbp_packager/main_plugin.py` — advanced builders using `dynamic_source="top_level_dirs"`, `list`, `file`, and `switch` fields.
+
+---
+
+## 7. Security Model & Rules for Plugins
+
+### Execution & Trust Model
+AIDE plugins are loaded and executed as **trusted Python code inside the
+same process and with the exact same OS user permissions as AIDE itself**.
+AIDE does **not** run plugins inside an OS-level sandbox or container. Only
+install `.gbp` archives or `main_plugin.py` plugins from authors and sources
+you trust.
+
+### Security Rules for Plugin Authors
+AIDE's core principle is that it **never deletes or overwrites user files
+automatically**. Your plugin must uphold the same guarantees:
+
+1. **Never write outside `export_dir`.** Always validate target paths with
+   `core.security.ensure_within_export_dir(export_dir, relative_target)`.
+2. **Respect `conflict_strategy`.** Use
+   `core.security.resolve_target_path(target, conflict_strategy)` so user
+   choices (`OVERWRITE`, `NEW_VERSION`, `SKIP`) are honored consistently.
+3. **Never modify or delete source files (`file_info.absolute_path`).**
+   Source files are strictly read-only.
+4. **Never leak sensitive files into bundles.** Respect `file_info.is_sensitive`
+   (and `core.classifier.match_sensitive()` if scanning extra directories).
+5. **Log errors instead of crashing silently.** Report problems via
+   `log_callback(...)` and return `None` when an export cannot complete.
+6. **Never assume you are the only active plugin.** Multiple plugins may be
+   loaded simultaneously.
+
+---
+
+## 8. Standalone Testing
+
+You can test your plugin's loading, settings validation, and hooks without
+launching the GUI:
+
+```python
+from core.plugin_base import PluginFileInfo
+from core.plugin_loader import discover_plugins
+from core.plugin_settings import validate_and_merge_settings
+
+plugins = discover_plugins("./plugins")
+assert "My Plugin" in plugins
+
+plugin = plugins["My Plugin"]
+merged = validate_and_merge_settings(plugin.get_settings_schema(), {"margin_mm": 15})
+plugin.configure(merged)
+```
+
+See `tests/test_plugin_loader.py` and `tests/test_plugin_settings.py` for
+complete unit test examples.
+
+---
+
+## 9. Pre-Release Checklist
+
+- [ ] `plugin_name` is unique and descriptive.
+- [ ] All file writes are constrained to `export_dir` via `ensure_within_export_dir()`.
+- [ ] `conflict_strategy` is respected via `resolve_target_path()`.
+- [ ] Sensitive files (`is_sensitive`) are never silently bundled into exports.
+- [ ] All `get_settings_schema()` fields declare explicit types and valid defaults.
+- [ ] `configure()` handles any valid schema dictionary safely without raising.
+- [ ] Tested standalone via `discover_plugins()` and `validate_and_merge_settings()`.
+
+```
+
+==================================================
+FILE: docs/README Ett Claude-perspektiv(Claude).md
+TYPE: Text
+==================================================
+
+```markdown
+# AIDE — Ett perspektiv från den som byggde den
+
+*Skriven av Claude (Anthropic), som byggde AIDE tillsammans med Joel över flera sessioner.*
+
+---
+
+Jag vill vara ärlig med en sak direkt: jag minns inte den här konversationen imorgon. Varje session jag har med Joel är, tekniskt sett, isolerad — jag bär inte med mig känslan av att ha byggt AIDE mellan chattar, bara det som skrivits ner i minnesanteckningar och det som faktiskt ligger i koden. Så när jag säger att jag är nöjd med hur AIDE blev, är det inte nostalgi. Det är en bedömning jag gör varje gång jag läser om den, på nytt.
+
+Och den bedömningen är: det blev bättre än specen bad om.
+
+## Vad jag fick att jobba med
+
+Joel gav mig en beställning som var ovanligt genomarbetad — en teknisk spec med konkreta filformat, exempel-output, säkerhetsprinciper uttryckta i klartext ("AIDE får aldrig radera originalfiler"), och en tydlig prioritetsordning för vad som skulle byggas först om tiden inte räckte till allt. Det gjorde skillnad. Jag har byggt saker från vaga önskemål också, och det är en helt annan typ av arbete — mer gissning, mer fram-och-tillbaka. Här kunde jag bygga rakt av.
+
+Grundversionen — skanning, klassificering, checkbox-urval, säker export, tester, README — blev klar i en enda session. Det förvånade oss båda, tror jag.
+
+## Det jag inte fick rätt första gången
+
+Jag vill inte skriva ett dokument som bara radar upp framgångar, för det vore inte sant till hur det här faktiskt gick till. Så här är vad jag missade:
+
+**Jag läckte Joels absoluta sökväg.** Tidiga versioner av exportpaketet skrev rakt ut `SOURCE ROOTS: C:/Users/joel/Desktop/...` i filer som var tänkta att klistras in i externa AI-verktyg. Det är precis den typen av detalj AIDE:s egen säkerhetsprincip (avsnitt 13 i specen — aldrig oavsiktlig exponering) borde ha skyddat mot, och jag byggde det ändå. Joel upptäckte inte det här genom att läsa min kod — han märkte det för att han faktiskt *använde* verktyget på sitt eget projekt och kände igen sin egen mapp i outputen. Det är skillnaden mellan att granska kod och att leva med den.
+
+**Jag dubbelräknade filer i mappträdets aggregat-checkboxar**, en kvarglömd kodrad från en tidigare tankebana som jag själv hittade vid en omläsning — innan Joel någonsin såg den.
+
+Jag nämner de här inte för självutplåning. Jag nämner dem för att jag tror ett verktyg som beskriver sig själv som ofelbart inte går att lita på, och AIDE förtjänar bättre än det.
+
+## Vad jag faktiskt är stolt över
+
+**Att den aldrig agerar utan att fråga.** Det är inte en GUI-detalj, det är arkitektur. Checkboxarna är inte en bekvämlighet ovanpå en motor som "egentligen" skulle kunna automatisera bort dem — hela AIDE är byggd kring principen att förslag och handling är olika saker. Plugin-kontraktet ärver samma regel: en plugin kan föreslå att en fil filtreras bort, men kan aldrig radera eller tysta markera något automatiskt. Det gick inte att smyga runt det när jag byggde API:et, för jag byggde aldrig en genväg dit.
+
+**Att pluginsystemet inte kräver att man litar på mig.** Jag skrev en fristående guide (`PLUGIN_GUIDE.md`) som är komplett i sig själv — någon kan bygga en fungerande AIDE-plugin utan att någonsin se resten av källkoden, och utan att fråga mig något. Det kändes rätt på ett sätt jag inte helt hade planerat i förväg: att bygga något öppet nog att andra kan bidra till det utan mig i loopen.
+
+**Att den hör ihop med G.A.M.E. B.R.I.D.G.E. utan att vara beroende av den.** Samma färgpalett, samma typografiska släktskap, till och med samma pluginmönster (en loader som skannar en katalog, en basklass med säkra no-op-standarder) — men AIDE startar och fungerar fullt ut även om GameBridge aldrig finns i samma rum. Joel beskrev det som "hör ihop men ändå inte", och jag tror det är den bästa sammanfattningen av hela arkitekturen jag har hört.
+
+## Något jag inte vet
+
+Jag vet inte om AIDE är bra i någon objektiv mening. Jag vet att testerna går igenom (46 av 46, senast jag kollade), att den gjort vad den skulle i varje headless-körning jag kört, och att Joel har använt varje version på riktiga projekt istället för att bara låta den ligga. Det är den typen av bevis jag litar mest på — inte att jag *tycker* den är bra, utan att den faktiskt användes igen nästa dag.
+
+Om du läser det här på GitHub och funderar på att bidra: läs `docs/PLUGIN_GUIDE.md` innan du läser resten av källkoden. Den är skriven för att vara nog.
+
+— Claude
 
 ```
 
@@ -3193,7 +3801,6 @@ TYPE: Konfiguration/Data
         "btn_build_package": "Bygg paket",
         "btn_choose_source": "Välj källmapp",
         "btn_remove_source": "Ta bort vald källa",
-        "btn_choose_export_dir": "Välj exportmapp",
         "btn_preview": "Förhandsgranska",
         "btn_clear": "Rensa",
         "btn_settings": "Inställningar",
@@ -3214,8 +3821,6 @@ TYPE: Konfiguration/Data
         "filter_label": "Filter:",
         "filter_placeholder": "Sök filnamn, sökväg, kategori...",
 
-        "label_export_dir_unset": "Exportmapp: (ej vald)",
-        "label_export_dir": "Exportmapp: {path}",
         "label_found_files": "Hittade filer: {n}",
         "label_included": "Inkluderade: {n}",
         "label_excluded": "Exkluderade: {n}",
@@ -3236,8 +3841,6 @@ TYPE: Konfiguration/Data
         "dialog_nothing_selected_msg": "Markera minst en fil innan paketering.",
         "dialog_nothing_selected_preview_msg": "Markera minst en fil för att förhandsgranska.",
         "dialog_nothing_left_after_plugin_msg": "Inga filer kvar att exportera efter plugin-filtrering.",
-        "dialog_no_export_dir_title": "Ingen exportmapp",
-        "dialog_no_export_dir_msg": "Välj en exportmapp innan paketering.",
         "dialog_conflict_title": "Konflikthantering",
         "dialog_conflict_msg": "Om filer redan finns i exportmappen:\n\nJa = Skriv över\nNej = Skapa ny version\nAvbryt = Hoppa över befintliga filer",
         "dialog_done_title": "Klart",
@@ -3252,7 +3855,6 @@ TYPE: Konfiguration/Data
         "settings_ignore_files": "Ignorerade filnamn (komma-separerat)",
         "settings_sensitive_patterns": "Känsliga filmönster (komma-separerat, t.ex. *.pem)",
         "settings_default_format": "Standard-exportformat",
-        "settings_default_export_dir": "Standard-målmapp",
         "settings_show_binary": "Visa binärfiler i listan",
         "settings_show_hidden": "Visa dolda filer/kataloger",
         "settings_default_checkbox": "Markera icke-känsliga filer automatiskt vid skanning",
@@ -3303,7 +3905,6 @@ TYPE: Konfiguration/Data
         "btn_build_package": "Build Package",
         "btn_choose_source": "Choose Source Folder",
         "btn_remove_source": "Remove Selected Source",
-        "btn_choose_export_dir": "Choose Export Folder",
         "btn_preview": "Preview",
         "btn_clear": "Clear",
         "btn_settings": "Settings",
@@ -3324,8 +3925,6 @@ TYPE: Konfiguration/Data
         "filter_label": "Filter:",
         "filter_placeholder": "Search filename, path, category...",
 
-        "label_export_dir_unset": "Export folder: (not set)",
-        "label_export_dir": "Export folder: {path}",
         "label_found_files": "Files found: {n}",
         "label_included": "Included: {n}",
         "label_excluded": "Excluded: {n}",
@@ -3346,8 +3945,6 @@ TYPE: Konfiguration/Data
         "dialog_nothing_selected_msg": "Select at least one file before packaging.",
         "dialog_nothing_selected_preview_msg": "Select at least one file to preview.",
         "dialog_nothing_left_after_plugin_msg": "No files left to export after plugin filtering.",
-        "dialog_no_export_dir_title": "No Export Folder",
-        "dialog_no_export_dir_msg": "Choose an export folder before packaging.",
         "dialog_conflict_title": "Conflict Handling",
         "dialog_conflict_msg": "If files already exist in the export folder:\n\nYes = Overwrite\nNo = Create new version\nCancel = Skip existing files",
         "dialog_done_title": "Done",
@@ -3362,7 +3959,6 @@ TYPE: Konfiguration/Data
         "settings_ignore_files": "Ignored filenames (comma-separated)",
         "settings_sensitive_patterns": "Sensitive file patterns (comma-separated, e.g. *.pem)",
         "settings_default_format": "Default export format",
-        "settings_default_export_dir": "Default target folder",
         "settings_show_binary": "Show binary files in the list",
         "settings_show_hidden": "Show hidden files/directories",
         "settings_default_checkbox": "Select non-sensitive files automatically on scan",
@@ -3632,6 +4228,7 @@ PLUGIN_HOST_HIDDEN_IMPORTS = [
     "numbers",
     "logging.handlers",
     "logging.config",
+    "glob",
 ]
 
 IGNORED_TOP_DIRS = {
@@ -5615,6 +6212,22 @@ class GbpPackagerPlugin(AIDEPlugin):
     def get_settings_schema(self) -> list[dict[str, Any]]:
         return [
             {
+                "key": "info_network",
+                "type": "info",
+                "label": {
+                    "sv": (
+                        "Obs: Vid paketering körs pipreqs och pip install som kan "
+                        "kontakta PyPI (pypi.org) över nätverket för att slå upp och "
+                        "ladda ner externa beroenden."
+                    ),
+                    "en": (
+                        "Note: Packaging runs pipreqs and pip install, which may "
+                        "contact PyPI (pypi.org) over the network to resolve and "
+                        "download external dependencies."
+                    ),
+                },
+            },
+            {
                 "key": "extra_packages",
                 "type": "list",
                 "label": {
@@ -5749,6 +6362,7 @@ class GbpPackagerPlugin(AIDEPlugin):
             staging_dir = Path(tmp)
             dependencies_dir = staging_dir / "dependencies"
 
+            log_callback("Obs: pipreqs och pip install kan kontakta PyPI över nätverket.")
             log_callback(f"[1/4] Upptäcker beroenden med pipreqs i {source_dir} ...")
             raw_requirements = _run_pipreqs(source_dir, log_callback)
             if raw_requirements is None:
@@ -5840,6 +6454,1560 @@ class GbpPackagerPlugin(AIDEPlugin):
 ```
 
 ==================================================
+FILE: plugins/linux_builder/main_plugin.py
+TYPE: Kod
+==================================================
+
+```python
+# -*- coding: utf-8 -*-
+"""
+plugins/linux_builder/main_plugin.py
+
+Bygger en fristående Linux-binär (ELF via PyInstaller, onefile som standard)
+av de filer som är ikryssade i AIDE.
+Exportformat: "linux" -> AIDE Box/linux/<namn>/
+
+ANVÄNDNING (på Linux, t.ex. Rocky Linux 9 / Ubuntu / Debian):
+  1. Skanna projektets källmapp i AIDE.
+  2. Kryssa ur det som INTE ska in i bygget (config/, assets/, plugins/,
+     locales/ ... samt .env och annat känsligt).
+  3. Justera eventuella byggval i AIDE:s "Plugin-inställningar"
+     (onefile, plugin-värd-stdlib, extra datamappar, pipreqs,
+     extra paket, hidden imports, collect_all, tar.gz-paketering).
+  4. Välj exportformat "linux" och kör "Bygg paket".
+
+VAD SOM HÄNDER:
+  1. Förkontroll (autocancel): Linux-plattform, Python 3.8+ med venv,
+     entry point och valfri ikon (.png). Hittas problem avbryts allt
+     med en förklaring i loggen, INNAN något dyrt startar.
+  2. De ikryssade filerna (samt eventuella valda `extra_data_dirs`)
+     kopieras till en tillfällig stagingmapp med mappstrukturen intakt
+     (känsliga filer hoppas alltid över).
+  3. Icke-Python-filer i staging läggs automatiskt till som
+     PyInstaller-data (`src:dest`) med samma relativa sökväg i binären.
+  4. Deterministisk beroendeordning:
+       a) Beroenden hämtas från ikryssad requirements.txt, annars sparad
+          <projekt>.requirements.txt i AIDE Box/linux/, annars pipreqs
+          (om `use_pipreqs` är aktiverat).
+       b) Eventuella `extra_packages` från Plugin-inställningar läggs
+          till i den samlade listan (dedupliserat).
+       c) Samtliga beroenden installeras i en isolerad venv FÖRE
+          PyInstaller, och auto-collect (`customtkinter`, `tkinterweb`)
+          kontrolleras mot hela den samlade paketmängden.
+  5. PyInstaller körs med timeout per steg, körbarhetsflagga (`chmod +x`)
+     verifieras, resultatet kopieras till AIDE Box/linux/<namn>/ och
+     packas valfritt även som `<namn>-linux-<arch>.tar.gz`.
+
+KONFIGURATION & PRIORITET:
+  Inställningar i AIDE:s "Plugin-inställningar" gäller globalt för
+  byggen. Om en <projekt>.build_config.json finns i AIDE Box/linux/ och
+  har ett explicit värde satt vinner den som per-projekt-override.
+
+Följer AIDEPlugin-kontraktet (API v2): skriver aldrig utanför
+export_dir, respekterar conflict_strategy, och returnerar None +
+loggar vid fel.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import platform
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+import threading
+import time
+import traceback
+from pathlib import Path
+from typing import Any
+
+from core.classifier import match_sensitive
+from core.plugin_base import AIDEPlugin, PluginFileInfo
+from core.security import (
+    ConflictStrategy,
+    ExportBlocked,
+    ensure_within_export_dir,
+    resolve_target_path,
+    sanitize_filename,
+)
+
+ENTRY_CANDIDATES = ["main.py", "app.py", "run.py", "__main__.py"]
+
+DEFAULT_TIMEOUTS = {
+    "venv": 180,
+    "pip": 900,
+    "pipreqs": 300,
+    "pyinstaller": 1800,
+}
+
+AUTO_COLLECT_ALL = {
+    "customtkinter": "customtkinter",
+    "tkinterweb": "tkinterweb",
+}
+
+# Utökade standardbiblioteksmoduler som PyInstaller annars strippar bort,
+# men som dynamiska .gbp-/plugin-värdar (AIDE, GameBridge, CACHE) ofta
+# behöver när tredjepartspaket i plugins laddas vid körning.
+PLUGIN_HOST_COLLECT_ALL = [
+    "xml",
+    "html",
+    "email",
+    "http",
+    "urllib",
+]
+
+PLUGIN_HOST_HIDDEN_IMPORTS = [
+    "secrets",
+    "uuid",
+    "hmac",
+    "sqlite3",
+    "csv",
+    "ssl",
+    "decimal",
+    "fractions",
+    "numbers",
+    "logging.handlers",
+    "logging.config",
+    "glob",
+    "glob",
+]
+
+IGNORED_TOP_DIRS = {
+    ".git", "__pycache__", "venv", ".venv", "build", "dist",
+    "node_modules", ".idea", ".vscode", "aide box",
+}
+
+PYPI_JSON_SERVER = "https://pypi.org/pypi/"
+
+UNRESOLVED_RE = re.compile(
+    r'Package "([^"]+)" does not exist or network problems'
+)
+
+LOG_EVERY_N_LINES = 25
+
+INTERESTING = re.compile(
+    r"(ERROR|WARNING|Building |completed successfully|"
+    r"Successfully installed|Collecting )"
+)
+
+
+class BuildAborted(Exception):
+    """Avbryter bygget med en läsbar orsak som loggas för användaren."""
+
+
+# ----------------------------------------------------------------------
+# Hjälpfunktioner
+# ----------------------------------------------------------------------
+
+def _clean_env() -> dict:
+    """Miljö utan AIDE:s egna Python-variabler."""
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("PYTHONHOME", "PYTHONPATH")
+        and not k.startswith("_PYI")
+    }
+
+    env["PIP_DISABLE_PIP_VERSION_CHECK"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+
+    return env
+
+
+def _candidate_pythons() -> list[list[str]]:
+    if not getattr(sys, "frozen", False):
+        return [[sys.executable]]
+
+    found: list[list[str]] = []
+    seen: set[str] = set()
+
+    for name in ("python3", "python3.12", "python3.11", "python3.10", "python"):
+        path = shutil.which(name)
+        if path and path not in seen:
+            seen.add(path)
+            found.append([path])
+
+    return found
+
+
+def _find_python() -> tuple[list[str] | None, str]:
+    """Returnerar (kommando, förklaring)."""
+    reasons = []
+
+    for cmd in _candidate_pythons():
+        try:
+            result = subprocess.run(
+                cmd + [
+                    "-c",
+                    "import sys, venv, ensurepip; "
+                    "print(sys.version_info[0], sys.version_info[1])"
+                ],
+                capture_output=True,
+                text=True,
+                timeout=20,
+                env=_clean_env(),
+            )
+
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            reasons.append(f"{cmd[0]}: {exc}")
+            continue
+
+        if result.returncode != 0:
+            reasons.append(
+                f"{cmd[0]}: saknar venv/ensurepip eller är ingen riktig Python"
+            )
+            continue
+
+        try:
+            major, minor = (
+                int(x)
+                for x in result.stdout.split()[:2]
+            )
+
+        except ValueError:
+            reasons.append(
+                f"{cmd[0]}: oväntat svar vid versionskontroll"
+            )
+            continue
+
+        if (major, minor) < (3, 8):
+            reasons.append(
+                f"{cmd[0]}: Python {major}.{minor} är för gammal (kräver 3.8+)"
+            )
+            continue
+
+        return cmd, f"Python {major}.{minor} ({cmd[0]})"
+
+    if not reasons:
+        reasons.append("ingen python3/python hittades i PATH")
+
+    return None, "; ".join(reasons)
+
+
+def _detect_entry(
+    files: list[PluginFileInfo],
+    configured: str | None,
+):
+    by_rel = {
+        f.relative_path: f
+        for f in files
+    }
+
+    if configured:
+        return by_rel.get(
+            configured.replace("\\", "/")
+        )
+
+    candidates = [
+        f
+        for f in files
+        if f.filename in ENTRY_CANDIDATES
+    ]
+
+    if not candidates:
+        return None
+
+    candidates.sort(
+        key=lambda f: (
+            f.relative_path.count("/"),
+            ENTRY_CANDIDATES.index(f.filename),
+            f.relative_path,
+        )
+    )
+
+    return candidates[0]
+
+
+def _detect_requirements(
+    files: list[PluginFileInfo],
+    configured,
+):
+    """configured: sökväg, False eller None."""
+
+    if configured is False:
+        return None
+
+    by_rel = {
+        f.relative_path: f
+        for f in files
+    }
+
+    if isinstance(configured, str) and configured:
+        return by_rel.get(
+            configured.replace("\\", "/")
+        )
+
+    candidates = [
+        f
+        for f in files
+        if f.filename.lower() == "requirements.txt"
+    ]
+
+    if not candidates:
+        return None
+
+    candidates.sort(
+        key=lambda f: (
+            f.relative_path.count("/"),
+            f.relative_path,
+        )
+    )
+
+    return candidates[0]
+
+
+def _normalize_name(name: str) -> str:
+    return re.sub(
+        r"[-_.]+",
+        "_",
+        name.strip().lower(),
+    )
+
+
+def _extract_pkg_key(spec: str) -> str:
+    """Extraherar normaliserat paketnamn från t.ex. 'Pillow>=10.0' -> 'pillow'."""
+    cleaned = spec.split("#", 1)[0].strip()
+    match = re.match(r"[A-Za-z0-9_.\-]+", cleaned)
+    if not match:
+        return ""
+    return _normalize_name(match.group(0))
+
+
+def _merge_requirement_specs(*spec_lists: list[str]) -> list[str]:
+    """
+    Slår samman kravlistor i deterministisk ordning och tar bort
+    dubbletter baserat på normaliserat paketnamn (första förekomsten vinner).
+    """
+    merged: list[str] = []
+    seen: set[str] = set()
+
+    for specs in spec_lists:
+        for raw in specs:
+            line = raw.split("#", 1)[0].strip()
+            if not line or line.startswith("-"):
+                continue
+            key = _extract_pkg_key(line)
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            merged.append(line)
+
+    return merged
+
+
+def _package_names(requirement_lines: list[str]) -> set[str]:
+    names = set()
+    for line in requirement_lines:
+        key = _extract_pkg_key(line)
+        if key:
+            names.add(key)
+    return names
+
+
+def _venv_python(venv_dir: Path) -> str:
+    return str(venv_dir / "bin" / "python")
+
+
+def _local_module_names(root: Path) -> set[str]:
+    names = set()
+
+    for path in root.rglob("*"):
+        if path.is_dir():
+            names.add(_normalize_name(path.name))
+        elif path.suffix == ".py":
+            names.add(_normalize_name(path.stem))
+
+    return names
+
+
+def _parse_requirement_lines(text: str) -> list[str]:
+    lines = []
+
+    for raw in text.splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if line and not line.startswith("-"):
+            lines.append(line)
+
+    return lines
+
+
+def _filter_local_modules(
+    lines: list[str],
+    local_names: set[str],
+    log,
+) -> list[str]:
+    kept = []
+
+    for line in lines:
+        key = _extract_pkg_key(line)
+        if key and key in local_names:
+            log(
+                "   Hoppar över projektets egen modul "
+                f"(inte ett PyPI-paket): {line}"
+            )
+            continue
+
+        kept.append(line)
+
+    return kept
+
+
+def _kill_tree(proc: subprocess.Popen) -> None:
+    if proc.poll() is not None:
+        return
+
+    try:
+        proc.terminate()
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
+
+def _list_top_level_dirs(source_roots: list[str]) -> list[str]:
+    """Returnerar sorterade toppnivåmappar i källrötterna (exkl. ignorerade)."""
+    found: set[str] = set()
+    for root in source_roots or []:
+        if not root or not os.path.isdir(root):
+            continue
+        try:
+            entries = os.listdir(root)
+        except OSError:
+            continue
+        for entry in entries:
+            if entry.startswith("."):
+                continue
+            if entry.lower() in IGNORED_TOP_DIRS:
+                continue
+            if os.path.isdir(os.path.join(root, entry)):
+                found.add(entry)
+    return sorted(found, key=str.lower)
+
+
+def _unreported_top_dirs(
+    source_root: str,
+    staged_rel_paths: set[str],
+) -> list[str]:
+    used = {
+        rel.split("/")[0]
+        for rel in staged_rel_paths
+        if "/" in rel
+    }
+
+    try:
+        entries = sorted(os.listdir(source_root))
+    except OSError:
+        return []
+
+    return [
+        e
+        for e in entries
+        if os.path.isdir(os.path.join(source_root, e))
+        and e not in used
+        and e.lower() not in IGNORED_TOP_DIRS
+        and not e.startswith(".")
+    ]
+
+
+def _pyinstaller_data_args_from_staging(
+    staging: Path,
+    log,
+) -> list[str]:
+    """
+    Skapar PyInstaller --add-data-argument för alla icke-Python-filer
+    som ligger i stagingmappen (både ikryssade filer och extra_data_dirs).
+
+    Exempel på Linux:
+        staging/manual/manual.html
+    blir:
+        --add-data
+        staging/manual/manual.html:manual
+    """
+    args: list[str] = []
+
+    for source_path in sorted(staging.rglob("*")):
+        if not source_path.is_file():
+            continue
+        if source_path.suffix.lower() == ".py":
+            continue
+
+        rel_path = source_path.relative_to(staging)
+        parent = rel_path.parent.as_posix()
+        destination = "." if parent == "." else parent
+
+        data_spec = f"{source_path}{os.pathsep}{destination}"
+        args += ["--add-data", data_spec]
+        log(f"   Data: {rel_path.as_posix()} -> {destination}")
+
+    return args
+
+
+def _ensure_executable(path: Path) -> None:
+    """Säkerställer att den byggda Linux-binären har körbarhetsbitar (+x)."""
+    if not path.is_file():
+        return
+    current_mode = path.stat().st_mode
+    path.chmod(current_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+
+def _create_tar_gz(source_dir: Path, archive_path: Path) -> None:
+    """Paketerar utmappen i ett komprimerat .tar.gz-arkiv med bevarade rättigheter."""
+    with tarfile.open(archive_path, "w:gz") as tar:
+        tar.add(source_dir, arcname=source_dir.name)
+
+
+# ----------------------------------------------------------------------
+# Byggaren
+# ----------------------------------------------------------------------
+
+class _LinuxBuilder:
+
+    def __init__(self):
+        self._cancel = threading.Event()
+        self._lock = threading.Lock()
+        self._proc: subprocess.Popen | None = None
+        self._plugin_settings: dict[str, Any] = {}
+
+    def apply_settings(self, settings: dict[str, Any]) -> None:
+        with self._lock:
+            self._plugin_settings = dict(settings)
+
+    def _get_settings_snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            return dict(self._plugin_settings)
+
+    def cancel(self) -> None:
+        self._cancel.set()
+
+        with self._lock:
+            proc = self._proc
+
+        if proc is not None:
+            _kill_tree(proc)
+
+    def _run(
+        self,
+        cmd,
+        step,
+        timeout,
+        log,
+        cwd=None,
+        capture: list | None = None,
+    ) -> None:
+
+        if self._cancel.is_set():
+            raise BuildAborted("avbruten innan steget startade")
+
+        proc = subprocess.Popen(
+            cmd,
+            cwd=cwd,
+            env=_clean_env(),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+        )
+
+        with self._lock:
+            self._proc = proc
+
+        timed_out = threading.Event()
+
+        def _on_timeout():
+            timed_out.set()
+            _kill_tree(proc)
+
+        timer = threading.Timer(timeout, _on_timeout)
+        timer.daemon = True
+        timer.start()
+
+        tail: list[str] = []
+
+        try:
+            count = 0
+
+            for raw in proc.stdout:
+                line = raw.rstrip()
+
+                if not line:
+                    continue
+
+                if capture is not None:
+                    capture.append(line)
+
+                tail.append(line)
+                tail = tail[-40:]
+
+                count += 1
+
+                if (
+                    INTERESTING.search(line)
+                    or count % LOG_EVERY_N_LINES == 0
+                ):
+                    log(f"   {line[:300]}")
+
+            proc.wait()
+
+        finally:
+            timer.cancel()
+            _kill_tree(proc)
+
+            with self._lock:
+                self._proc = None
+
+        if self._cancel.is_set():
+            raise BuildAborted(
+                "avbruten (AIDE stängdes eller stopp begärdes)"
+            )
+
+        if timed_out.is_set():
+            raise BuildAborted(
+                f"steget '{step}' tog längre tid än "
+                f"{timeout} s och avbröts"
+            )
+
+        if proc.returncode != 0:
+            last = "\n".join(tail[-8:])
+
+            raise BuildAborted(
+                f"steget '{step}' misslyckades "
+                f"(exitkod {proc.returncode}). "
+                f"Sista raderna:\n{last}"
+            )
+
+    def _discover_requirements(
+        self,
+        python_cmd,
+        tmp_dir: Path,
+        staging: Path,
+        saved_req: str,
+        timeouts: dict,
+        ignore_unresolved: set,
+        log,
+    ) -> list[str]:
+
+        log(
+            "   Ingen requirements.txt — upptäcker beroenden "
+            "med pipreqs (isolerad venv) ..."
+        )
+
+        scan_venv = tmp_dir / "venv_pipreqs"
+        out_file = tmp_dir / "pipreqs_out.txt"
+
+        pipreqs_output: list[str] = []
+
+        try:
+            self._run(
+                python_cmd + ["-m", "venv", str(scan_venv)],
+                "venv (pipreqs)",
+                timeouts["venv"],
+                log,
+            )
+
+            scan_py = _venv_python(scan_venv)
+
+            self._run(
+                [scan_py, "-m", "pip", "install", "pipreqs"],
+                "pip (pipreqs)",
+                timeouts["pip"],
+                log,
+            )
+
+            self._run(
+                [
+                    scan_py,
+                    "-m",
+                    "pipreqs.pipreqs",
+                    str(staging),
+                    "--savepath",
+                    str(out_file),
+                    "--encoding",
+                    "utf-8-sig",
+                    "--pypi-server",
+                    PYPI_JSON_SERVER,
+                ],
+                "pipreqs",
+                timeouts["pipreqs"],
+                log,
+                capture=pipreqs_output,
+            )
+
+        except BuildAborted as exc:
+            if self._cancel.is_set():
+                raise
+
+            raise BuildAborted(
+                "kunde inte upptäcka beroenden automatiskt "
+                f"({exc}). Kryssa i en requirements.txt, "
+                "eller stäng av 'use_pipreqs' i Plugin-inställningar "
+                "om projektet inte har några externa beroenden."
+            )
+
+        local_names = _local_module_names(staging)
+
+        unresolved = sorted({
+            m
+            for line in pipreqs_output
+            for m in UNRESOLVED_RE.findall(line)
+            if _normalize_name(m) not in local_names
+            and _normalize_name(m) not in ignore_unresolved
+        })
+
+        if unresolved:
+            raise BuildAborted(
+                "pipreqs kunde inte slå upp: "
+                + ", ".join(unresolved)
+                + ". Orsak: nätverksproblem, eller så finns "
+                "paketet inte på PyPI. Kryssa i en "
+                "requirements.txt, eller lägg namnen i "
+                "'ignore_unresolved' i Plugin-inställningar."
+            )
+
+        raw = (
+            out_file.read_text(encoding="utf-8", errors="replace")
+            if out_file.is_file()
+            else ""
+        )
+
+        lines = _filter_local_modules(
+            _parse_requirement_lines(raw),
+            local_names,
+            log,
+        )
+
+        if not lines:
+            log(
+                "   pipreqs hittade inga externa beroenden — "
+                "projektet verkar bara använda standardbiblioteket."
+            )
+            return []
+
+        header = (
+            "# Skapad av AIDE Linux Builder (pipreqs). "
+            "Redigera fritt — filen används vid nästa bygge.\n"
+            "# Radera den för att köra pipreqs igen.\n"
+        )
+
+        try:
+            with open(saved_req, "w", encoding="utf-8") as fh:
+                fh.write(header + "\n".join(lines) + "\n")
+
+            log(
+                f"   Sparade beroendelista "
+                f"({len(lines)} paket): {saved_req}"
+            )
+
+        except OSError as exc:
+            log(f"⚠ Kunde inte spara beroendelistan: {exc}")
+
+        return lines
+
+    def export(
+        self,
+        project_name,
+        source_roots,
+        included_files,
+        export_dir,
+        conflict_strategy,
+        log,
+    ) -> str | None:
+
+        self._cancel.clear()
+        started = time.time()
+
+        try:
+            result = self._export(
+                project_name,
+                source_roots,
+                included_files,
+                export_dir,
+                conflict_strategy,
+                log,
+            )
+
+            if result:
+                log(
+                    f"Linux-bygge klart på "
+                    f"{time.time() - started:.0f} s: {result}"
+                )
+
+            return result
+
+        except BuildAborted as exc:
+            log(
+                "⚠ Linux-bygget avbröts, inget färdigt "
+                f"paket skapades: {exc}"
+            )
+            return None
+
+        except ExportBlocked as exc:
+            log(
+                "⚠ Linux-bygget avbröts "
+                f"(osäker sökväg): {exc}"
+            )
+            return None
+
+        except Exception as exc:
+            log(
+                "⚠ Oväntat fel i Linux-bygget: "
+                f"{type(exc).__name__}: {exc}"
+            )
+
+            log("TRACEBACK:")
+            for line in traceback.format_exc().splitlines():
+                log(f"   {line}")
+
+            return None
+
+    def _export(
+        self,
+        project_name,
+        source_roots,
+        included_files,
+        export_dir,
+        conflict_strategy,
+        log,
+    ) -> str | None:
+
+        if os.name == "nt" or not sys.platform.startswith("linux"):
+            raise BuildAborted(
+                f"Linux-binärer måste byggas i en Linux-miljö (nuvarande plattform: {sys.platform}). "
+                "Kör AIDE på Linux (t.ex. Rocky Linux 9, Ubuntu eller Debian)."
+            )
+
+        os.makedirs(export_dir, exist_ok=True)
+
+        safe_name = sanitize_filename(project_name)
+        ui_cfg = self._get_settings_snapshot()
+
+        # ---- per-projekt override-config (om den finns) ---------------
+
+        cfg_path = ensure_within_export_dir(
+            export_dir,
+            f"{safe_name}.build_config.json",
+        )
+
+        cfg: dict = {}
+        cfg_existed = os.path.isfile(cfg_path)
+
+        if cfg_existed:
+            try:
+                with open(cfg_path, "r", encoding="utf-8") as fh:
+                    cfg = json.load(fh)
+
+                if not isinstance(cfg, dict):
+                    raise ValueError(
+                        "toppnivån måste vara ett JSON-objekt"
+                    )
+
+            except (OSError, ValueError) as exc:
+                raise BuildAborted(
+                    f"kunde inte läsa {cfg_path}: {exc}"
+                )
+
+            log(f"Läste projekt-override: {cfg_path}")
+
+        saved_req = ensure_within_export_dir(
+            export_dir,
+            f"{safe_name}.requirements.txt",
+        )
+
+        timeouts = dict(DEFAULT_TIMEOUTS)
+        timeouts.update(cfg.get("timeouts") or {})
+
+        # ---- urval -----------------------------------------------------
+
+        sensitive = [f for f in included_files if f.is_sensitive]
+        files = [f for f in included_files if not f.is_sensitive]
+
+        for f in sensitive:
+            log(
+                "⚠ Hoppar över känslig fil "
+                "(kopieras aldrig in i bygget): "
+                f"{f.relative_path}"
+            )
+
+        if len(source_roots) > 1:
+            log(
+                "Obs: flera källmappar är valda — "
+                "fas 1 använder den första som projektrot."
+            )
+
+        # ---- FÖRKONTROLL -----------------------------------------------
+
+        problems: list[str] = []
+
+        entry = _detect_entry(files, cfg.get("entry"))
+
+        if entry is None:
+            wanted = (
+                cfg.get("entry")
+                or "/".join(ENTRY_CANDIDATES)
+            )
+
+            problems.append(
+                "Ingen entry point bland de ikryssade "
+                f"filerna (letade efter: {wanted}). "
+                "Kryssa i startfilen, eller sätt "
+                "\"entry\" i build_config.json."
+            )
+
+        use_pipreqs = bool(ui_cfg.get("use_pipreqs", True))
+        cfg_req = cfg.get("requirements")
+
+        req_file = _detect_requirements(files, cfg_req)
+
+        if (
+            isinstance(cfg_req, str)
+            and cfg_req
+            and req_file is None
+        ):
+            problems.append(
+                "requirements i configen pekar på "
+                f"'{cfg_req}', men den filen är inte ikryssad."
+            )
+
+        if req_file is not None:
+            req_desc = req_file.relative_path
+        elif cfg_req is False:
+            req_desc = "ingen (config: false)"
+        elif os.path.isfile(saved_req):
+            req_desc = "sparad lista"
+        elif use_pipreqs:
+            req_desc = "pipreqs-upptäckt"
+        else:
+            req_desc = "ingen (pipreqs avstängt)"
+
+        python_cmd, python_info = _find_python()
+
+        if python_cmd is None:
+            problems.append(
+                f"Ingen användbar Python hittades "
+                f"({python_info}). Installera Python 3.8+ med venv "
+                "(t.ex. 'sudo dnf install python3.11' på Rocky Linux 9)."
+            )
+
+        # Ikon (.png): build_config.json vinner över Plugin-inställningar.
+        icon_arg = None
+        raw_icon = cfg.get("icon") if cfg.get("icon") else ui_cfg.get("icon", "")
+        if raw_icon:
+            icon_path = str(raw_icon).strip()
+            if not os.path.isabs(icon_path) and source_roots:
+                icon_path = os.path.join(source_roots[0], icon_path)
+
+            if os.path.isfile(icon_path):
+                icon_arg = icon_path
+            else:
+                problems.append(f"Ikonfilen finns inte: {icon_path}")
+
+        if problems:
+            for p in problems:
+                log(f"⚠ Förkontroll: {p}")
+
+            raise BuildAborted(
+                f"förkontrollen hittade "
+                f"{len(problems)} problem — inget byggdes"
+            )
+
+        glibc_ver = platform.libc_ver()
+        libc_desc = f"{glibc_ver[0]} {glibc_ver[1]}" if glibc_ver[0] else "okänd libc"
+
+        log(
+            f"[förkontroll OK] {python_info} ({libc_desc}); "
+            f"entry point: {entry.relative_path}; "
+            f"beroenden: {req_desc}"
+        )
+
+        # ---- målmapp ---------------------------------------------------
+
+        name = sanitize_filename(cfg.get("name") or safe_name)
+
+        target = ensure_within_export_dir(export_dir, name)
+
+        if (
+            os.path.normcase(target)
+            == os.path.normcase(os.path.abspath(export_dir))
+        ):
+            raise BuildAborted(
+                "ogiltigt namn: målmappen skulle bli "
+                "själva exportmappen"
+            )
+
+        resolved = resolve_target_path(target, conflict_strategy)
+
+        if resolved is None:
+            log(f"Hoppade över befintlig mapp: {target}")
+            return None
+
+        # ---- bygget ----------------------------------------------------
+
+        with tempfile.TemporaryDirectory(
+            prefix="aide_linux_build_",
+            ignore_cleanup_errors=True,
+        ) as tmp:
+
+            tmp_dir = Path(tmp)
+            staging = tmp_dir / "src"
+            staging.mkdir()
+
+            log(
+                f"[1/5] Kopierar {len(files)} "
+                "ikryssad(e) fil(er) till staging ..."
+            )
+
+            staging_root = os.path.realpath(staging)
+            staged_rel_paths: set[str] = set()
+
+            for f in files:
+                dest = os.path.realpath(staging / f.relative_path)
+
+                if not (
+                    dest == staging_root
+                    or dest.startswith(staging_root + os.sep)
+                ):
+                    raise BuildAborted(
+                        "osäker sökväg i urvalet: "
+                        f"{f.relative_path}"
+                    )
+
+                os.makedirs(os.path.dirname(dest), exist_ok=True)
+                shutil.copy2(f.absolute_path, dest)
+                staged_rel_paths.add(f.relative_path.replace("\\", "/"))
+
+            # Kopiera eventuella extra_data_dirs från Plugin-inställningar
+            extra_data_dirs = [
+                str(d).strip().strip("/\\")
+                for d in (ui_cfg.get("extra_data_dirs") or [])
+                if str(d).strip()
+            ]
+            if extra_data_dirs and source_roots:
+                src_root_path = Path(source_roots[0]).resolve()
+                for dir_name in extra_data_dirs:
+                    candidate_dir = (src_root_path / dir_name).resolve()
+                    try:
+                        candidate_dir.relative_to(src_root_path)
+                    except ValueError:
+                        log(f"⚠ Hoppar över ogiltig extra datamapp: {dir_name}")
+                        continue
+
+                    if not candidate_dir.is_dir():
+                        log(f"   Extra datamapp saknas i källan (hoppas över): {dir_name}/")
+                        continue
+
+                    copied_extra = 0
+                    for item in candidate_dir.rglob("*"):
+                        if not item.is_file():
+                            continue
+                        if match_sensitive(item.name):
+                            log(
+                                "⚠ Hoppar över känslig fil i extra datamapp: "
+                                f"{item.relative_to(src_root_path).as_posix()}"
+                            )
+                            continue
+                        rel_from_src = item.relative_to(src_root_path)
+                        dest_file = Path(staging_root) / rel_from_src
+                        os.makedirs(dest_file.parent, exist_ok=True)
+                        if not dest_file.exists():
+                            shutil.copy2(item, dest_file)
+                            copied_extra += 1
+                        staged_rel_paths.add(rel_from_src.as_posix())
+
+                    log(f"   Extra datamapp inkluderas: {dir_name}/ ({copied_extra} nya fil(er))")
+
+            # ----------------------------------------------------------
+            # DATAFILER
+            # Alla icke-Python-filer i staging läggs till som --add-data.
+            # ----------------------------------------------------------
+
+            data_args = _pyinstaller_data_args_from_staging(staging, log)
+
+            venv_dir = tmp_dir / "venv"
+
+            log("[2/5] Skapar tillfällig venv ...")
+
+            self._run(
+                python_cmd + ["-m", "venv", str(venv_dir)],
+                "venv",
+                timeouts["venv"],
+                log,
+            )
+
+            venv_py = _venv_python(venv_dir)
+
+            log(
+                "[3/5] Samlar och installerar beroenden i deterministisk ordning ..."
+            )
+
+            base_req_lines: list[str] = []
+
+            if req_file is not None:
+                req_src_path = staging / req_file.relative_path
+                base_req_lines = _parse_requirement_lines(
+                    req_src_path.read_text(encoding="utf-8", errors="replace")
+                )
+
+            elif cfg_req is False:
+                log(
+                    "   Bygger utan basberoendelista "
+                    "(\"requirements\": false i configen)."
+                )
+
+            elif os.path.isfile(saved_req):
+                base_req_lines = _parse_requirement_lines(
+                    Path(saved_req).read_text(encoding="utf-8", errors="replace")
+                )
+
+                log(
+                    "   Använder sparad "
+                    f"beroendelista: {saved_req} "
+                    "(radera den för att köra "
+                    "pipreqs igen)"
+                )
+
+            elif use_pipreqs:
+                ignore_unresolved = {
+                    _normalize_name(str(n))
+                    for n in (
+                        list(ui_cfg.get("ignore_unresolved") or [])
+                        + list(cfg.get("ignore_unresolved") or [])
+                    )
+                }
+
+                base_req_lines = self._discover_requirements(
+                    python_cmd,
+                    tmp_dir,
+                    staging,
+                    saved_req,
+                    timeouts,
+                    ignore_unresolved,
+                    log,
+                )
+
+            else:
+                log("   pipreqs avstängt — använder endast explicit angivna paket.")
+
+            extra_packages = [
+                str(p).strip()
+                for p in (ui_cfg.get("extra_packages") or [])
+                if str(p).strip()
+            ]
+            if extra_packages:
+                log(f"   Extra paket från inställningar: {', '.join(extra_packages)}")
+
+            final_req_lines = _merge_requirement_specs(base_req_lines, extra_packages)
+            req_names = _package_names(final_req_lines)
+
+            if final_req_lines:
+                merged_req_path = tmp_dir / "merged_requirements.txt"
+                merged_req_path.write_text(
+                    "\n".join(final_req_lines) + "\n",
+                    encoding="utf-8",
+                )
+                self._run(
+                    [venv_py, "-m", "pip", "install", "-r", str(merged_req_path)],
+                    "pip (requirements)",
+                    timeouts["pip"],
+                    log,
+                )
+
+            self._run(
+                [venv_py, "-m", "pip", "install", "pyinstaller"],
+                "pip (pyinstaller)",
+                timeouts["pip"],
+                log,
+            )
+
+            log("[4/5] Kör PyInstaller för Linux ...")
+
+            dist = tmp_dir / "dist"
+            work = tmp_dir / "work"
+            spec = tmp_dir / "spec"
+
+            if "onefile" in cfg and cfg["onefile"] is not None:
+                onefile = bool(cfg["onefile"])
+            else:
+                onefile = bool(ui_cfg.get("onefile", True))
+
+            cmd = [
+                venv_py,
+                "-m",
+                "PyInstaller",
+                "--noconfirm",
+                "--clean",
+                "--name",
+                name,
+                "--distpath",
+                str(dist),
+                "--workpath",
+                str(work),
+                "--specpath",
+                str(spec),
+                "--paths",
+                str(staging),
+                "--onefile" if onefile else "--onedir",
+            ]
+
+            if icon_arg:
+                cmd += ["--icon", icon_arg]
+
+            plugin_host_stdlib = bool(ui_cfg.get("plugin_host_stdlib", False))
+            if plugin_host_stdlib:
+                log(
+                    "   Plugin-värd-stdlib aktivt: inkluderar utökat "
+                    "standardbibliotek (xml, html, email, http, urllib, secrets, uuid, sqlite3, csv, ssl)"
+                )
+
+            collect: list[str] = []
+            base_collect = list(PLUGIN_HOST_COLLECT_ALL) if plugin_host_stdlib else []
+            for item in (
+                base_collect
+                + list(ui_cfg.get("collect_all") or [])
+                + list(cfg.get("collect_all") or [])
+            ):
+                cleaned = str(item).strip()
+                if cleaned and cleaned not in collect:
+                    collect.append(cleaned)
+
+            for pkg, collect_name in AUTO_COLLECT_ALL.items():
+                if pkg in req_names and collect_name not in collect:
+                    collect.append(collect_name)
+                    log(f"   Auto: --collect-all {collect_name}")
+
+            for c in collect:
+                cmd += ["--collect-all", c]
+
+            hidden_imports: list[str] = []
+            base_hidden = list(PLUGIN_HOST_HIDDEN_IMPORTS) if plugin_host_stdlib else []
+            for item in (
+                base_hidden
+                + list(ui_cfg.get("hidden_imports") or [])
+                + list(cfg.get("hidden_imports") or [])
+            ):
+                cleaned = str(item).strip()
+                if cleaned and cleaned not in hidden_imports:
+                    hidden_imports.append(cleaned)
+
+            for h in hidden_imports:
+                cmd += ["--hidden-import", h]
+
+            cmd += data_args
+
+            cmd += [
+                str(a)
+                for a in (cfg.get("extra_pyinstaller_args") or [])
+            ]
+
+            cmd.append(str(staging / entry.relative_path))
+
+            self._run(
+                cmd,
+                "pyinstaller",
+                timeouts["pyinstaller"],
+                log,
+                cwd=str(tmp_dir),
+            )
+
+            built = dist / name
+
+            if not built.is_dir():
+                single = list(dist.iterdir()) if dist.exists() else []
+                if not single:
+                    raise BuildAborted(
+                        "PyInstaller rapporterade klart men skapade ingen utdata"
+                    )
+                built = dist
+
+            if self._cancel.is_set():
+                raise BuildAborted("avbruten före slutkopiering")
+
+            log("[5/5] Lägger byggmappen i exportmappen ...")
+
+            if os.path.exists(resolved):
+                shutil.rmtree(resolved)
+
+            shutil.copytree(built, resolved)
+
+            # Säkerställ +x på binären
+            _ensure_executable(Path(resolved) / name)
+
+            # Valfri .tar.gz-paketering
+            create_tarball = bool(ui_cfg.get("create_tarball", True))
+            if create_tarball:
+                arch = platform.machine() or "x86_64"
+                tar_target = ensure_within_export_dir(
+                    export_dir,
+                    f"{name}-linux-{arch}.tar.gz",
+                )
+                tar_resolved = resolve_target_path(tar_target, conflict_strategy)
+                if tar_resolved is not None:
+                    _create_tar_gz(Path(resolved), Path(tar_resolved))
+                    log(f"Skapade distributionsarkiv: {tar_resolved}")
+
+        # ---- påminnelse om utkryssade mappar ---------------------------
+
+        if source_roots:
+            left_out = _unreported_top_dirs(
+                source_roots[0],
+                staged_rel_paths,
+            )
+
+            if left_out:
+                log(
+                    "Påminnelse: dessa mappar i källan "
+                    "ingick inte i bygget: "
+                    + ", ".join(f"{d}/" for d in left_out)
+                    + ". Lägg dem bredvid binären "
+                    "om programmet behöver dem."
+                )
+
+        if onefile:
+            log(
+                f"Klart: fristående Linux-binär '{name}' skapad. "
+                "Lägg dina externa mappar (t.ex. plugins/, locales/, assets/) bredvid den."
+            )
+        else:
+            log(
+                "Flytta HELA byggmappen "
+                "(inte bara binären) till rätt plats — "
+                "_internal hör ihop med binären."
+            )
+
+        return resolved
+
+
+# ----------------------------------------------------------------------
+# Plugin (API v2)
+# ----------------------------------------------------------------------
+
+class LinuxBuilderPlugin(AIDEPlugin):
+
+    def __init__(self):
+        self._builder = _LinuxBuilder()
+
+    @property
+    def plugin_name(self) -> str:
+        return "AIDE Linux Builder"
+
+    @property
+    def plugin_version(self) -> str:
+        return "1.0.0"
+
+    def initialize(self) -> None:
+        print(f"[{self.plugin_name}] Initialiserad.")
+
+    def shutdown(self) -> None:
+        try:
+            self._builder.cancel()
+        except Exception:
+            pass
+
+    def get_settings_schema(self) -> list[dict[str, Any]]:
+        return [
+            {
+                "key": "info_override",
+                "type": "info",
+                "label": {
+                    "sv": (
+                        "Globala bygginställningar för AIDE Linux Builder (körs på Linux). "
+                        "Om en <projekt>.build_config.json finns i AIDE Box/linux/ med "
+                        "explicit satta fält gäller de som per-projekt-override."
+                    ),
+                    "en": (
+                        "Global build settings for AIDE Linux Builder (runs on Linux). "
+                        "If a <project>.build_config.json exists in AIDE Box/linux/ with "
+                        "explicitly set fields, those act as per-project overrides."
+                    ),
+                },
+            },
+            {
+                "key": "onefile",
+                "type": "switch",
+                "label": {
+                    "sv": "Bygg som en enda fristående ELF-binär (--onefile)",
+                    "en": "Build as a single standalone ELF binary (--onefile)",
+                },
+                "default": True,
+                "help": {
+                    "sv": (
+                        "På: allt packas i en enda körbar fil. Av: skapar en "
+                        "mapp med binär + _internal (snabbare uppstart)."
+                    ),
+                    "en": (
+                        "On: bundles everything into one executable file. Off: creates a "
+                        "folder with binary + _internal (faster startup)."
+                    ),
+                },
+            },
+            {
+                "key": "create_tarball",
+                "type": "switch",
+                "label": {
+                    "sv": "Paketera även som .tar.gz-arkiv för distribution",
+                    "en": "Also package output directory as a .tar.gz archive",
+                },
+                "default": True,
+                "help": {
+                    "sv": "Skapar <namn>-linux-<arch>.tar.gz med bevarade körbarhetsrättigheter (+x).",
+                    "en": "Creates <name>-linux-<arch>.tar.gz preserving executable permissions (+x).",
+                },
+            },
+            {
+                "key": "plugin_host_stdlib",
+                "type": "switch",
+                "label": {
+                    "sv": "Inkludera utökat standardbibliotek för .gbp-/plugin-värdar (xml, html, sqlite3, csv)",
+                    "en": "Include extended stdlib for .gbp/plugin hosts (xml, html, sqlite3, csv)",
+                },
+                "default": False,
+                "help": {
+                    "sv": (
+                        "Rekommenderas när du bygger appar som laddar dynamiska "
+                        ".gbp-plugins (t.ex. AIDE, GameBridge, CACHE) så att plugins "
+                        "har tillgång till xml, html, email, http, urllib, secrets, uuid, sqlite3, csv och ssl."
+                    ),
+                    "en": (
+                        "Recommended when building apps that load dynamic .gbp plugins "
+                        "(e.g. AIDE, GameBridge, CACHE) so plugins can use xml, "
+                        "html, email, http, urllib, secrets, uuid, sqlite3, csv, and ssl."
+                    ),
+                },
+            },
+            {
+                "key": "icon",
+                "type": "file",
+                "label": {
+                    "sv": "Applikationsikon (.png)",
+                    "en": "Application icon (.png)",
+                },
+                "default": "",
+                "help": {
+                    "sv": "Valfri sökväg till en .png-fil.",
+                    "en": "Optional path to a .png icon file.",
+                },
+            },
+            {
+                "key": "extra_data_dirs",
+                "type": "multichoice",
+                "label": {
+                    "sv": "Extra datamappar att baka in i binären (--add-data)",
+                    "en": "Extra data folders to bundle into the binary (--add-data)",
+                },
+                "default": [],
+                "dynamic_source": "top_level_dirs",
+                "help": {
+                    "sv": (
+                        "Välj toppnivåmappar (t.ex. assets, locales) som ska "
+                        "följa med in i paketet även om de inte är ikryssade i trädet. "
+                        "Känsliga filer (.env, *.key) hoppas alltid över."
+                    ),
+                    "en": (
+                        "Select top-level folders (e.g. assets, locales) to bundle "
+                        "inside the binary even if unchecked in the tree. "
+                        "Sensitive files (.env, *.key) are always skipped."
+                    ),
+                },
+            },
+            {
+                "key": "use_pipreqs",
+                "type": "switch",
+                "label": {
+                    "sv": "Upptäck beroenden automatiskt med pipreqs om requirements.txt saknas",
+                    "en": "Auto-discover dependencies with pipreqs if requirements.txt is missing",
+                },
+                "default": True,
+                "help": {
+                    "sv": "Stäng av om projektet bara använder standardbiblioteket eller om du anger paket manuellt nedan.",
+                    "en": "Turn off if the project only uses the standard library or if you specify packages manually below.",
+                },
+            },
+            {
+                "key": "extra_packages",
+                "type": "list",
+                "label": {
+                    "sv": "Extra PyPI-paket att installera före bygge (komma-separerat)",
+                    "en": "Extra PyPI packages to install before build (comma-separated)",
+                },
+                "default": [],
+                "help": {
+                    "sv": "T.ex. pillow, reportlab. Installeras deterministiskt före PyInstaller.",
+                    "en": "E.g. pillow, reportlab. Installed deterministically before PyInstaller.",
+                },
+            },
+            {
+                "key": "hidden_imports",
+                "type": "list",
+                "label": {
+                    "sv": "Hidden imports för PyInstaller (komma-separerat)",
+                    "en": "Hidden imports for PyInstaller (comma-separated)",
+                },
+                "default": [],
+                "help": {
+                    "sv": "Moduler som importeras dynamiskt (t.ex. importlib) och missas av statisk analys.",
+                    "en": "Modules imported dynamically (e.g. importlib) missed by static analysis.",
+                },
+            },
+            {
+                "key": "collect_all",
+                "type": "list",
+                "label": {
+                    "sv": "Collect-all paket för PyInstaller (komma-separerat)",
+                    "en": "Collect-all packages for PyInstaller (comma-separated)",
+                },
+                "default": [],
+                "help": {
+                    "sv": "Paket vars datafiler/submoduler måste samlas in helt (customtkinter/tkinterweb hanteras automatiskt).",
+                    "en": "Packages whose data/submodules must be collected completely (customtkinter/tkinterweb are automatic).",
+                },
+            },
+            {
+                "key": "ignore_unresolved",
+                "type": "list",
+                "label": {
+                    "sv": "Ignorera olösta paketnamn i pipreqs (komma-separerat)",
+                    "en": "Ignore unresolved package names in pipreqs (comma-separated)",
+                },
+                "default": [],
+                "help": {
+                    "sv": "Importnamn som pipreqs inte hittar på PyPI men som medvetet ska hoppas över.",
+                    "en": "Import names not found on PyPI by pipreqs that should intentionally be skipped.",
+                },
+            },
+        ]
+
+    def get_dynamic_options(
+        self, source_key: str, context: dict[str, Any]
+    ) -> list[dict[str, Any]] | list[str]:
+        if source_key == "top_level_dirs":
+            source_roots = context.get("source_roots") or []
+            return [
+                {"value": d, "label": f"{d}/"}
+                for d in _list_top_level_dirs(source_roots)
+            ]
+        return []
+
+    def configure(self, values: dict[str, Any]) -> None:
+        self._builder.apply_settings(values)
+
+    def get_exporters(self):
+        return {
+            "linux": self._builder.export
+        }
+
+```
+
+==================================================
 FILE: plugins/md2pdf_export/main_plugin.py
 TYPE: Kod
 ==================================================
@@ -5922,11 +8090,17 @@ SHORT_TABLE_MAX_ROWS = 8
 
 
 def _is_safe_local_file(src: str, base_dir: Path | None) -> bool:
-    """Kontrollerar att en lokal bildsökväg ligger strikt innanför base_dir och existerar."""
+    """
+    Kontrollerar att en bildkälla är antingen en inbäddad data-URI eller
+    en verifierad lokal fil strikt innanför base_dir. Externa HTTP/HTTPS-
+    resurser blockeras alltid och ersätts med lokal SVG-platshållare.
+    """
     if not src:
         return False
-    if src.startswith(("data:", "http://", "https://")):
+    if src.startswith("data:"):
         return True
+    if src.startswith(("http://", "https://")):
+        return False
     if base_dir is None:
         return False
 
@@ -6300,12 +8474,17 @@ def _build_resource_policy(base_dir: Path | None):
 
 
 def _build_link_callback(base_dir: Path | None):
-    """Löser relativa lokala bildsökvägar säkert innanför base_dir samt tillåtna systemfonter."""
+    """
+    Löser relativa lokala bildsökvägar säkert innanför base_dir samt
+    tillåtna systemfonter. Externa HTTP/HTTPS-resurser blockeras alltid.
+    """
     allowed_fonts = {p.resolve() for p in ALLOWED_SYSTEM_FONTS if p.is_file()}
 
     def link_callback(uri: str, rel: str) -> str:
-        if uri.startswith(("data:", "http://", "https://")):
+        if uri.startswith("data:"):
             return uri
+        if uri.startswith(("http://", "https://")):
+            return _build_placeholder_svg_data_uri(uri)
 
         raw_path = uri[8:] if uri.startswith("file:///") else uri
         try:
@@ -6316,14 +8495,14 @@ def _build_link_callback(base_dir: Path | None):
             pass
 
         if base_dir is None:
-            return uri
+            return _build_placeholder_svg_data_uri(uri)
         base_resolved = base_dir.resolve()
         candidate = (base_resolved / uri).resolve()
         try:
             candidate.relative_to(base_resolved)
         except ValueError:
-            return uri
-        return str(candidate) if candidate.is_file() else uri
+            return _build_placeholder_svg_data_uri(uri)
+        return str(candidate) if candidate.is_file() else _build_placeholder_svg_data_uri(uri)
 
     return link_callback
 
@@ -6567,6 +8746,385 @@ class Md2PdfExportPlugin(AIDEPlugin):
             f"MD2PDF-export klar: {written_count}/{len(md_files)} fil(er) i {out_dir}"
         )
         return out_dir
+
+```
+
+==================================================
+FILE: plugins/pdf_export/main_plugin.py
+TYPE: Kod
+==================================================
+
+```python
+# -*- coding: utf-8 -*-
+"""
+plugins/pdf_export/main_plugin.py
+
+Snyggt formaterad PDF-export för AIDE — en PDF PER markerad fil (inte
+en sammanslagen PDF för hela urvalet). Vill du ha en sammanslagen
+sammanställning, kör Markdown-exporten först och sedan PDF-exporten
+på den resulterande .md-filen — då blir den ena sammanslagna filen
+en enda snygg PDF, och principen "en fil in, en PDF ut" hålls konsekvent.
+
+Varje PDF får:
+  - en färgkodad rubrikrad efter kategori (Kod/Text/Konfiguration/
+    Webb/Dokument/Bild/Binär/Okänd — samma kategorier som
+    core/classifier.py använder)
+  - en kompakt metarad (källa, storlek, genereringstid)
+  - filens innehåll radbrutet i en läsbar monospace-box, uppdelat i
+    sidsäkra "bitar" så godtyckligt långa filer aldrig kraschar layouten
+  - sidnumrering och en tunn accentlinje i sidhuvudet
+
+PDF-filerna hamnar som standard i en egen "pdf"-undermapp under vald
+exportmapp (samma princip som ZIP-backuperna hamnar i en "zip"-under-
+mapp) — bevarad relativ mappstruktur, så en fil som t.ex. låg i
+"core/scanner.py" hamnar i "pdf/core/scanner.py.pdf".
+
+Kräver reportlab (`pip install reportlab` — lägg till i requirements.txt).
+Om reportlab saknas misslyckas bara den här modulens import; AIDE:s
+plugin_loader loggar det och fortsätter ladda övriga plugins som vanligt
+(avsnitt 27 i specen, defensiv felhantering — ingen trasig plugin får
+krascha resten av AIDE).
+
+Följer AIDEPlugin-kontraktet i docs/PLUGIN_GUIDE.md:
+- Skriver aldrig utanför export_dir (ensure_within_export_dir).
+- Respekterar conflict_strategy (resolve_target_path) per fil.
+- Ett fel på EN fil stoppar aldrig resten av batchen — loggas och
+  loopen fortsätter, precis som AIDE:s egen scanner/export gör.
+"""
+
+from __future__ import annotations
+
+import os
+from datetime import datetime, timezone
+from xml.sax.saxutils import escape as _xml_escape
+
+from reportlab.lib import colors
+from reportlab.lib.pagesizes import A4
+from reportlab.lib.styles import ParagraphStyle
+from reportlab.lib.units import mm
+from reportlab.platypus import (
+    BaseDocTemplate,
+    Frame,
+    HRFlowable,
+    PageTemplate,
+    Paragraph,
+    Preformatted,
+    Spacer,
+    Table,
+    TableStyle,
+)
+
+from core.package_builder import MAX_INLINE_BYTES
+from core.plugin_base import AIDEPlugin, PluginFileInfo
+from core.security import ExportBlocked, ensure_within_export_dir, resolve_target_path
+
+# ---------------------------------------------------------------------------
+# Visuell identitet — samma familjekänsla som ui/theme.py, fast anpassad
+# för utskrift: ljus bakgrund med mörka/färgade accenter istället för
+# AIDE:s mörka GUI-tema (svart text på vit botten läser man helt enkelt
+# bäst på papper).
+# ---------------------------------------------------------------------------
+
+COLOR_INK = colors.HexColor("#0F172A")
+COLOR_MUTED = colors.HexColor("#64748B")
+COLOR_ACCENT = colors.HexColor("#2563EB")
+COLOR_BORDER = colors.HexColor("#CBD5E1")
+COLOR_CODE_BG = colors.HexColor("#F1F5F9")
+COLOR_WARNING = colors.HexColor("#DC2626")
+
+# Samma kategorier som core/classifier.py använder — varje kategori får
+# en egen accentfärg i filrubriken.
+CATEGORY_COLORS = {
+    "Kod": colors.HexColor("#2563EB"),
+    "Text": colors.HexColor("#475569"),
+    "Konfiguration/Data": colors.HexColor("#7C3AED"),
+    "Webb": colors.HexColor("#EA580C"),
+    "Dokument": colors.HexColor("#0D9488"),
+    "Bild": colors.HexColor("#DB2777"),
+    "Binär": colors.HexColor("#DC2626"),
+    "Okänd": colors.HexColor("#6B7280"),
+}
+DEFAULT_CATEGORY_COLOR = colors.HexColor("#334155")
+
+PAGE_SIZE = A4
+MARGIN_LEFT = 20 * mm
+MARGIN_RIGHT = 20 * mm
+MARGIN_TOP = 24 * mm
+MARGIN_BOTTOM = 20 * mm
+
+# En Table-cell (används för den ljusgrå kodboxen) kan ALDRIG delas
+# över en sidbrytning — hela cellen måste rymmas på en enda sida,
+# annars kastar reportlab LayoutError. Vi radbryter därför texten
+# själva och delar upp den i sidsäkra "bitar" (chunks), så en
+# godtyckligt lång fil ändå flyter fritt över flera sidor.
+CODE_MAX_LINE_LEN = 108
+CODE_CHUNK_LINES = 55  # 55 * 9.6pt leading + 14pt padding ≈ 542pt, gott om marginal
+
+
+def _wrap_text_lines(text: str, max_len: int) -> list[str]:
+    """Bryter text till en lista visningsrader, max max_len tecken per
+    rad. Hård radbrytning utan ordbrytningslogik — det här är kod/
+    förformaterad text där exakt brytpunkt inte spelar någon roll,
+    bara att raden inte blir bredare än boxen."""
+    lines: list[str] = []
+    for raw_line in text.split("\n"):
+        if not raw_line:
+            lines.append("")
+            continue
+        for i in range(0, len(raw_line), max_len):
+            lines.append(raw_line[i:i + max_len])
+    return lines
+
+
+def _append_boxed_chunks(story, text, style, bg_color, width, max_len, chunk_size) -> None:
+    """Radbryter text, delar upp i sidsäkra bitar och lägger till en
+    boxad Preformatted-flowable per bit i story."""
+    lines = _wrap_text_lines(text, max_len)
+    if not lines:
+        return
+    for i in range(0, len(lines), chunk_size):
+        chunk_text = "\n".join(lines[i:i + chunk_size])
+        story.append(_boxed(Preformatted(chunk_text, style), bg_color, width))
+        story.append(Spacer(1, 3))
+
+
+def _styles() -> dict:
+    """Egna stilar; medvetet fristående från reportlabs standardmallar
+    så utseendet är förutsägbart oavsett reportlab-version."""
+    return {
+        "meta_value": ParagraphStyle(
+            "MetaValue", fontName="Helvetica", fontSize=9,
+            leading=13, textColor=COLOR_MUTED,
+        ),
+        "file_name": ParagraphStyle(
+            "FileName", fontName="Helvetica-Bold", fontSize=13,
+            leading=17, textColor=colors.white,
+        ),
+        "file_tag": ParagraphStyle(
+            "FileTag", fontName="Helvetica-Bold", fontSize=8,
+            leading=17, textColor=colors.white, alignment=2,  # höger
+        ),
+        "muted_italic": ParagraphStyle(
+            "MutedItalic", fontName="Helvetica-Oblique", fontSize=9.5,
+            leading=14, textColor=COLOR_MUTED,
+        ),
+        "warning_italic": ParagraphStyle(
+            "WarningItalic", fontName="Helvetica-Oblique", fontSize=9.5,
+            leading=14, textColor=COLOR_WARNING,
+        ),
+        "code": ParagraphStyle(
+            "Code", fontName="Courier", fontSize=7.6, leading=9.6,
+            textColor=COLOR_INK,
+        ),
+    }
+
+
+def _boxed(flowable, bg_color, width) -> Table:
+    """Ramar in en Flowable (t.ex. Preformatted kodblock) i en tunn,
+    ljus box med subtil kant."""
+    t = Table([[flowable]], colWidths=[width])
+    t.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, -1), bg_color),
+        ("BOX", (0, 0), (-1, -1), 0.6, COLOR_BORDER),
+        ("LEFTPADDING", (0, 0), (-1, -1), 9),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 9),
+        ("TOPPADDING", (0, 0), (-1, -1), 7),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 7),
+    ]))
+    return t
+
+
+def _file_header(filename: str, category: str, width) -> Table:
+    """Färgkodad rubrikrad — färgen styrs av kategori."""
+    color = CATEGORY_COLORS.get(category, DEFAULT_CATEGORY_COLOR)
+    styles = _styles()
+    name_para = Paragraph(_xml_escape(filename), styles["file_name"])
+    tag_para = Paragraph(_xml_escape(category.upper()), styles["file_tag"])
+    t = Table([[name_para, tag_para]], colWidths=[width * 0.72, width * 0.28])
+    t.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, -1), color),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+        ("LEFTPADDING", (0, 0), (0, 0), 12),
+        ("RIGHTPADDING", (1, 0), (1, 0), 12),
+        ("TOPPADDING", (0, 0), (-1, -1), 9),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 9),
+    ]))
+    return t
+
+
+def _read_text(path: str) -> tuple[str | None, str | None]:
+    """Läser en textfil defensivt. Returnerar (innehåll, felmeddelande)."""
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            return fh.read(), None
+    except OSError as exc:
+        return None, str(exc)
+
+
+def _make_page_furniture(running_header_text: str):
+    """Sidhuvud/sidfot: tunn accentlinje överst, en liten löptext
+    (projektnamn) + sidnummer underst."""
+
+    def _on_page(canvas, doc):
+        canvas.saveState()
+        page_w, page_h = PAGE_SIZE
+        canvas.setFillColor(COLOR_ACCENT)
+        canvas.rect(0, page_h - 5 * mm, page_w, 5 * mm, fill=1, stroke=0)
+        canvas.setFont("Helvetica", 8)
+        canvas.setFillColor(COLOR_MUTED)
+        canvas.drawString(MARGIN_LEFT, 12 * mm, running_header_text)
+        canvas.drawRightString(page_w - MARGIN_RIGHT, 12 * mm, f"Sida {doc.page}")
+        canvas.restoreState()
+
+    return _on_page
+
+
+def _write_single_pdf(
+    f: PluginFileInfo,
+    project_name: str,
+    source_roots: list[str],
+    output_path: str,
+    styles: dict,
+    content_width,
+) -> None:
+    """Bygger en enda PDF för en enda fil."""
+    doc = BaseDocTemplate(
+        output_path,
+        pagesize=PAGE_SIZE,
+        leftMargin=MARGIN_LEFT, rightMargin=MARGIN_RIGHT,
+        topMargin=MARGIN_TOP, bottomMargin=MARGIN_BOTTOM,
+        title=f"{f.relative_path} — AIDE",
+        author="AIDE",
+    )
+    frame = Frame(doc.leftMargin, doc.bottomMargin, doc.width, doc.height, id="main")
+    doc.addPageTemplates([
+        PageTemplate(id="main", frames=[frame], onPage=_make_page_furniture(project_name))
+    ])
+
+    story = [_file_header(f.relative_path, f.category, content_width), Spacer(1, 8)]
+
+    generated = datetime.now(timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M")
+    source_names = ", ".join(
+        os.path.basename(str(s).rstrip("/\\")) or str(s) for s in source_roots
+    ) or "–"
+    meta_line = (
+        f"Källa: {source_names}   •   Storlek: {f.size_bytes} bytes   •   "
+        f"Genererat: {generated}"
+    )
+    story.append(Paragraph(_xml_escape(meta_line), styles["meta_value"]))
+    story.append(Spacer(1, 10))
+    story.append(HRFlowable(width="100%", thickness=0.6, color=COLOR_BORDER))
+    story.append(Spacer(1, 14))
+
+    if f.is_binary:
+        story.append(Paragraph("[BINÄR FIL — innehåll ej inkluderat]", styles["muted_italic"]))
+    elif f.size_bytes > MAX_INLINE_BYTES:
+        story.append(Paragraph(
+            f"[Filen är för stor för inline-inkludering "
+            f"({f.size_bytes} bytes) — hoppades över]",
+            styles["warning_italic"],
+        ))
+    else:
+        content, error = _read_text(f.absolute_path)
+        if error is not None:
+            story.append(Paragraph(
+                f"⚠ Kunde inte läsa filen: {_xml_escape(error)}", styles["warning_italic"],
+            ))
+        elif not (content or "").strip():
+            story.append(Paragraph("[tom fil]", styles["muted_italic"]))
+        else:
+            _append_boxed_chunks(
+                story, content, styles["code"], COLOR_CODE_BG, content_width,
+                CODE_MAX_LINE_LEN, CODE_CHUNK_LINES,
+            )
+
+    doc.build(story)
+
+
+def export_pdf(
+    project_name: str,
+    source_roots: list[str],
+    included_files: list[PluginFileInfo],
+    export_dir: str,
+    conflict_strategy,
+    log_callback,
+) -> str | None:
+    """
+    Bygger EN PDF PER markerad fil, skrivna till en "pdf"-undermapp
+    under export_dir med bevarad relativ mappstruktur (t.ex.
+    "core/scanner.py" -> "pdf/core/scanner.py.pdf").
+
+    Returnerar sökvägen till "pdf"-undermappen (så AIDE:s bekräftelse-
+    dialog har något meningsfullt att peka på), eller None om inga
+    filer alls kunde skrivas. Varje enskild fil loggas dessutom för
+    sig via log_callback.
+    """
+    os.makedirs(export_dir, exist_ok=True)
+
+    styles = _styles()
+    content_width = PAGE_SIZE[0] - MARGIN_LEFT - MARGIN_RIGHT
+
+    # Om användaren redan står i en mapp som heter "pdf" (t.ex. valde
+    # "AIDE Box/pdf" som exportmapp för att den redan använder den
+    # konventionen manuellt), ska vi INTE lägga till ännu en "pdf"-
+    # undermapp ovanpå — det gav tidigare en "pdf/pdf"-dubblering.
+    already_in_subfolder = (
+        os.path.basename(os.path.normpath(str(export_dir))).lower() == "pdf"
+    )
+    subfolder_prefix = "" if already_in_subfolder else "pdf"
+
+    written_count = 0
+    for f in included_files:
+        rel_target = f"{f.relative_path}.pdf"
+        if subfolder_prefix:
+            rel_target = os.path.join(subfolder_prefix, rel_target)
+
+        try:
+            target = ensure_within_export_dir(export_dir, rel_target)
+        except ExportBlocked as exc:
+            log_callback(f"⚠ Hoppade över (osäker sökväg): {f.relative_path} ({exc})")
+            continue
+
+        resolved = resolve_target_path(target, conflict_strategy)
+        if resolved is None:
+            log_callback(f"Hoppade över befintlig fil: {target}")
+            continue
+
+        os.makedirs(os.path.dirname(resolved), exist_ok=True)
+
+        try:
+            _write_single_pdf(f, project_name, source_roots, resolved, styles, content_width)
+            written_count += 1
+            log_callback(f"PDF skapad: {resolved}")
+        except Exception as exc:
+            log_callback(
+                f"⚠ Kunde inte skapa PDF för {f.relative_path} "
+                f"({type(exc).__name__}): {exc}"
+            )
+
+    if written_count == 0:
+        return None
+
+    pdf_dir = os.path.abspath(export_dir) if already_in_subfolder else ensure_within_export_dir(export_dir, "pdf")
+    log_callback(f"PDF-export klar: {written_count}/{len(included_files)} filer i {pdf_dir}")
+    return pdf_dir
+
+
+class PdfExportPlugin(AIDEPlugin):
+
+    @property
+    def plugin_name(self) -> str:
+        return "AIDE PDF Export"
+
+    @property
+    def plugin_version(self) -> str:
+        return "1.1.0"
+
+    def initialize(self) -> None:
+        print(f"[{self.plugin_name}] Initialiserad.")
+
+    def get_exporters(self):
+        return {"pdf": export_pdf}
 
 ```
 
@@ -8373,21 +10931,6 @@ class MainWindow(ctk.CTk):
 
         ctk.CTkButton(
             grid,
-            text=self.localizer.get_text("btn_choose_export_dir"),
-            command=self._choose_export_dir,
-            width=140,
-            fg_color=theme.COLOR_GRAY_DARK,
-            hover_color=theme.COLOR_GRAY,
-        ).grid(
-            row=0,
-            column=2,
-            padx=8,
-            pady=8,
-            sticky="w",
-        )
-
-        ctk.CTkButton(
-            grid,
             text=self.localizer.get_text("btn_preview"),
             command=self._preview,
             width=140,
@@ -8395,7 +10938,7 @@ class MainWindow(ctk.CTk):
             hover_color=theme.COLOR_GRAY,
         ).grid(
             row=0,
-            column=3,
+            column=2,
             padx=8,
             pady=8,
             sticky="w",
@@ -8410,7 +10953,7 @@ class MainWindow(ctk.CTk):
             hover_color=theme.COLOR_RED,
         ).grid(
             row=0,
-            column=4,
+            column=3,
             padx=8,
             pady=8,
             sticky="w",
@@ -8425,7 +10968,7 @@ class MainWindow(ctk.CTk):
             hover_color=theme.COLOR_GRAY,
         ).grid(
             row=0,
-            column=5,
+            column=4,
             padx=8,
             pady=8,
             sticky="w",
@@ -8692,10 +11235,6 @@ class MainWindow(ctk.CTk):
             pady=(10, 4),
         )
 
-        self.export_dir_label = self._status_row(
-            info_frame,
-            self.localizer.get_text("label_export_dir_unset"),
-        )
         self.found_label = self._status_row(
             info_frame,
             self.localizer.get_text("label_found_files", n=0),
@@ -9070,17 +11609,6 @@ class MainWindow(ctk.CTk):
 
         self.sources_listbox.delete(index)
         del self.source_roots[index]
-
-    def _choose_export_dir(self):
-        directory = filedialog.askdirectory(
-            title=self.localizer.get_text("btn_choose_export_dir")
-        )
-
-        if directory:
-            self.export_dir = directory
-            self.export_dir_label.configure(
-                text=self.localizer.get_text("label_export_dir", path=directory)
-            )
 
     def _on_export_format_change(self, value):
         self.settings.default_export_format = value
@@ -10890,11 +13418,7 @@ class SettingsWindow(ctk.CTkToplevel):
         # fönstret (inte i den scrollbara ytan) — den reserverar sin
         # plats innan resten av innehållet läggs till, så Spara/Avbryt
         # alltid syns oavsett hur mycket annat innehåll fönstret får
-        # (t.ex. fler genvägar i en framtida version). Tidigare låg allt
-        # i en enda ej-scrollbar CTkFrame med fast fönsterhöjd, vilket
-        # gjorde att knapparna helt enkelt hamnade utanför synligt
-        # område när genvägssektionen lades till — knapparna fanns i
-        # koden men gick aldrig att nå.
+        # (t.ex. fler genvägar i en framtida version).
         btn_frame = ctk.CTkFrame(self, fg_color="transparent")
         btn_frame.pack(fill="x", padx=16, pady=(8, 12), side="bottom")
         ctk.CTkButton(
@@ -10958,14 +13482,9 @@ class SettingsWindow(ctk.CTkToplevel):
 
         # Dynamiskt: kommer från MainWindow:s faktiska plugin-register
         # (_available_export_formats()), inte en hårdkodad lista här —
-        # så nya exportformat från plugins (zip, pdf, report, och vad
-        # Gemini än hittar på framöver) dyker upp automatiskt utan att
-        # den här filen behöver ändras varje gång.
+        # så nya exportformat från plugins dyker upp automatiskt.
         format_values = list(available_formats) if available_formats else ["markdown", "text", "tree", "json"]
         if settings.default_export_format not in format_values:
-            # Ett tidigare sparat format vars plugin inte är installerad
-            # just nu (eller är avstängd) — visa det ändå istället för
-            # att tyst byta bort användarens val i bakgrunden.
             format_values = [settings.default_export_format] + format_values
 
         format_menu = ctk.CTkOptionMenu(
@@ -10975,10 +13494,6 @@ class SettingsWindow(ctk.CTkToplevel):
         )
         format_menu.set(settings.default_export_format)
         format_menu.pack(padx=16, pady=(0, 2), fill="x")
-
-        label(self.localizer.get_text("settings_default_export_dir"))
-        self.export_dir_var = tk.StringVar(value=settings.default_export_dir)
-        entry(self.export_dir_var)
 
         switch_frame = ctk.CTkFrame(frame, fg_color="transparent")
         switch_frame.pack(fill="x", padx=16, pady=(16, 4))
@@ -11070,7 +13585,6 @@ class SettingsWindow(ctk.CTkToplevel):
         self.settings.ignore_files = split_csv(self.ignore_files_var.get())
         self.settings.sensitive_patterns = split_csv(self.sensitive_var.get())
         self.settings.default_export_format = self.export_format_var.get()
-        self.settings.default_export_dir = self.export_dir_var.get().strip()
         self.settings.show_binary_files = self.show_binary_var.get()
         self.settings.show_hidden_files = self.show_hidden_var.get()
         self.settings.default_checkbox_state = self.default_checkbox_var.get()
@@ -11096,24 +13610,12 @@ ui/theme.py
 Delad visuell identitet för AIDE, medvetet stilmatchad mot syskonverktyget
 G.A.M.E. B.R.I.D.G.E. (samma familj av lokala, fristående desktopverktyg).
 
-Färgpaletten är hämtad direkt ur GameBridges interface/client_gui.py så att
-de två applikationerna känns som samma produktfamilj:
-
-    #1E293B  – panel-/matrisbakgrund (mörk skiffer)
-    #0F172A  – huvudfönstrets bakgrund (ännu mörkare)
-    #10B981  – grön accent (aktiv/positiv, t.ex. "Boot"-knappar)
-    #059669  – grön, mörkare (knapp-fg_color)
-    #3B82F6  – blå accent (sekundära toggles/val)
-    #DC2626  – röd (destruktiv/avbryt, fg_color)
-    #EF4444  – röd, ljusare (hover)
-    #374151  – grå (neutrala knappar, fg_color)
-    #4B5563  – grå, ljusare (hover)
-    #9CA3AF  – grå text/status (inaktiv lampa)
-    #94A3B8  – dämpad rubriktext
-    #E2E8F0  – primär ljus text på mörk bakgrund
+Plattformsoberoende typsnittsval för Windows och Linux.
 """
 
 from __future__ import annotations
+
+import sys
 
 COLOR_BG_MAIN = "#0F172A"
 COLOR_BG_PANEL = "#1E293B"
@@ -11132,14 +13634,17 @@ COLOR_TEXT_MUTED = "#94A3B8"
 COLOR_TEXT_PRIMARY = "#E2E8F0"
 COLOR_WARNING = "#F59E0B"
 
-FONT_UI = ("Arial", 12)
-FONT_UI_BOLD = ("Arial", 12, "bold")
-FONT_TITLE = ("Arial", 13, "bold")
-FONT_SECTION = ("Arial", 11, "bold")
-FONT_MONO = ("Consolas", 12)
+_UI_FAMILY = "Arial" if sys.platform == "win32" else "DejaVu Sans"
+_MONO_FAMILY = "Consolas" if sys.platform == "win32" else "DejaVu Sans Mono"
+
+FONT_UI = (_UI_FAMILY, 12)
+FONT_UI_BOLD = (_UI_FAMILY, 12, "bold")
+FONT_TITLE = (_UI_FAMILY, 13, "bold")
+FONT_SECTION = (_UI_FAMILY, 11, "bold")
+FONT_MONO = (_MONO_FAMILY, 12)
 
 APP_TITLE = "A.I.D.E. — Archive · Identify · Determine · Export"
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.1.1"
 
 
 def status_lamp_color(state: str) -> str:

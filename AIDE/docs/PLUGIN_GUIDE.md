@@ -361,8 +361,16 @@ AIDE ships with several real plugins you can inspect and copy from:
 
 ---
 
-## 7. Security Rules for Plugins
+## 7. Security Model & Rules for Plugins
 
+### Execution & Trust Model
+AIDE plugins are loaded and executed as **trusted Python code inside the
+same process and with the exact same OS user permissions as AIDE itself**.
+AIDE does **not** run plugins inside an OS-level sandbox or container. Only
+install `.gbp` archives or `main_plugin.py` plugins from authors and sources
+you trust.
+
+### Security Rules for Plugin Authors
 AIDE's core principle is that it **never deletes or overwrites user files
 automatically**. Your plugin must uphold the same guarantees:
 

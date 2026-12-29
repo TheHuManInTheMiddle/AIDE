@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import os
 import queue
-import sys
 import threading
 import tkinter as tk
 from datetime import datetime
@@ -93,19 +92,11 @@ class MainWindow(ctk.CTk):
         self.minsize(960, 620)
         self.configure(fg_color=theme.COLOR_BG_MAIN)
         ico_path = PathCore.get_absolute_path("assets", "aide.ico")
-        png_path = PathCore.get_absolute_path("assets", "aide.png")
-        if sys.platform == "win32" and os.path.isfile(ico_path):
+        if os.path.isfile(ico_path):
             try:
                 self.iconbitmap(ico_path)
             except Exception:
                 pass
-        elif os.path.isfile(png_path):
-            try:
-                self._icon_img = tk.PhotoImage(file=png_path)
-                self.iconphoto(True, self._icon_img)
-            except Exception:
-                pass
-
 
         self.source_roots: list[str] = []
 
@@ -390,21 +381,6 @@ class MainWindow(ctk.CTk):
 
         ctk.CTkButton(
             grid,
-            text=self.localizer.get_text("btn_choose_export_dir"),
-            command=self._choose_export_dir,
-            width=140,
-            fg_color=theme.COLOR_GRAY_DARK,
-            hover_color=theme.COLOR_GRAY,
-        ).grid(
-            row=0,
-            column=2,
-            padx=8,
-            pady=8,
-            sticky="w",
-        )
-
-        ctk.CTkButton(
-            grid,
             text=self.localizer.get_text("btn_preview"),
             command=self._preview,
             width=140,
@@ -412,7 +388,7 @@ class MainWindow(ctk.CTk):
             hover_color=theme.COLOR_GRAY,
         ).grid(
             row=0,
-            column=3,
+            column=2,
             padx=8,
             pady=8,
             sticky="w",
@@ -427,7 +403,7 @@ class MainWindow(ctk.CTk):
             hover_color=theme.COLOR_RED,
         ).grid(
             row=0,
-            column=4,
+            column=3,
             padx=8,
             pady=8,
             sticky="w",
@@ -442,7 +418,7 @@ class MainWindow(ctk.CTk):
             hover_color=theme.COLOR_GRAY,
         ).grid(
             row=0,
-            column=5,
+            column=4,
             padx=8,
             pady=8,
             sticky="w",
@@ -709,10 +685,6 @@ class MainWindow(ctk.CTk):
             pady=(10, 4),
         )
 
-        self.export_dir_label = self._status_row(
-            info_frame,
-            self.localizer.get_text("label_export_dir_unset"),
-        )
         self.found_label = self._status_row(
             info_frame,
             self.localizer.get_text("label_found_files", n=0),
@@ -1087,17 +1059,6 @@ class MainWindow(ctk.CTk):
 
         self.sources_listbox.delete(index)
         del self.source_roots[index]
-
-    def _choose_export_dir(self):
-        directory = filedialog.askdirectory(
-            title=self.localizer.get_text("btn_choose_export_dir")
-        )
-
-        if directory:
-            self.export_dir = directory
-            self.export_dir_label.configure(
-                text=self.localizer.get_text("label_export_dir", path=directory)
-            )
 
     def _on_export_format_change(self, value):
         self.settings.default_export_format = value

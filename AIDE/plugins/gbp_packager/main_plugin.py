@@ -241,6 +241,22 @@ class GbpPackagerPlugin(AIDEPlugin):
     def get_settings_schema(self) -> list[dict[str, Any]]:
         return [
             {
+                "key": "info_network",
+                "type": "info",
+                "label": {
+                    "sv": (
+                        "Obs: Vid paketering körs pipreqs och pip install som kan "
+                        "kontakta PyPI (pypi.org) över nätverket för att slå upp och "
+                        "ladda ner externa beroenden."
+                    ),
+                    "en": (
+                        "Note: Packaging runs pipreqs and pip install, which may "
+                        "contact PyPI (pypi.org) over the network to resolve and "
+                        "download external dependencies."
+                    ),
+                },
+            },
+            {
                 "key": "extra_packages",
                 "type": "list",
                 "label": {
@@ -375,6 +391,7 @@ class GbpPackagerPlugin(AIDEPlugin):
             staging_dir = Path(tmp)
             dependencies_dir = staging_dir / "dependencies"
 
+            log_callback("Obs: pipreqs och pip install kan kontakta PyPI över nätverket.")
             log_callback(f"[1/4] Upptäcker beroenden med pipreqs i {source_dir} ...")
             raw_requirements = _run_pipreqs(source_dir, log_callback)
             if raw_requirements is None:

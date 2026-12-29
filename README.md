@@ -48,6 +48,8 @@ Projects can contain information that should not accidentally leave the local en
 
 AIDE identifies potentially sensitive material and keeps it out of exports by default.
 
+> **Note on sensitivity detection:** Flagging is filename- and pattern-based (e.g., `.env`, `*.pem`, `*.key`, `*secret*`, `*password*`). Hardcoded secrets or API keys inside regular source code files are not scanned or detected automatically—always review your selected files before exporting.
+
 It also avoids exposing the original local filesystem path in exported project representations.
 
 ### Export it

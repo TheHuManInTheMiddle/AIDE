@@ -75,11 +75,17 @@ SHORT_TABLE_MAX_ROWS = 8
 
 
 def _is_safe_local_file(src: str, base_dir: Path | None) -> bool:
-    """Kontrollerar att en lokal bildsökväg ligger strikt innanför base_dir och existerar."""
+    """
+    Kontrollerar att en bildkälla är antingen en inbäddad data-URI eller
+    en verifierad lokal fil strikt innanför base_dir. Externa HTTP/HTTPS-
+    resurser blockeras alltid och ersätts med lokal SVG-platshållare.
+    """
     if not src:
         return False
-    if src.startswith(("data:", "http://", "https://")):
+    if src.startswith("data:"):
         return True
+    if src.startswith(("http://", "https://")):
+        return False
     if base_dir is None:
         return False
 
@@ -453,12 +459,17 @@ def _build_resource_policy(base_dir: Path | None):
 
 
 def _build_link_callback(base_dir: Path | None):
-    """Löser relativa lokala bildsökvägar säkert innanför base_dir samt tillåtna systemfonter."""
+    """
+    Löser relativa lokala bildsökvägar säkert innanför base_dir samt
+    tillåtna systemfonter. Externa HTTP/HTTPS-resurser blockeras alltid.
+    """
     allowed_fonts = {p.resolve() for p in ALLOWED_SYSTEM_FONTS if p.is_file()}
 
     def link_callback(uri: str, rel: str) -> str:
-        if uri.startswith(("data:", "http://", "https://")):
+        if uri.startswith("data:"):
             return uri
+        if uri.startswith(("http://", "https://")):
+            return _build_placeholder_svg_data_uri(uri)
 
         raw_path = uri[8:] if uri.startswith("file:///") else uri
         try:
@@ -469,14 +480,14 @@ def _build_link_callback(base_dir: Path | None):
             pass
 
         if base_dir is None:
-            return uri
+            return _build_placeholder_svg_data_uri(uri)
         base_resolved = base_dir.resolve()
         candidate = (base_resolved / uri).resolve()
         try:
             candidate.relative_to(base_resolved)
         except ValueError:
-            return uri
-        return str(candidate) if candidate.is_file() else uri
+            return _build_placeholder_svg_data_uri(uri)
+        return str(candidate) if candidate.is_file() else _build_placeholder_svg_data_uri(uri)
 
     return link_callback
 

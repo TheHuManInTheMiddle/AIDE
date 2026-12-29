@@ -43,7 +43,6 @@ class Settings:
     ignore_files: list = field(default_factory=lambda: sorted(DEFAULT_IGNORE_FILES))
     sensitive_patterns: list = field(default_factory=lambda: list(DEFAULT_SENSITIVE_PATTERNS))
     default_export_format: str = "markdown"  # markdown | text | json
-    default_export_dir: str = ""
     show_binary_files: bool = True
     show_hidden_files: bool = False
     default_checkbox_state: bool = True  # True = markera icke-känsliga filer som standard

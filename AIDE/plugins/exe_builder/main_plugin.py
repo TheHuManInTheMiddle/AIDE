@@ -108,6 +108,7 @@ PLUGIN_HOST_HIDDEN_IMPORTS = [
     "numbers",
     "logging.handlers",
     "logging.config",
+    "glob",
 ]
 
 IGNORED_TOP_DIRS = {

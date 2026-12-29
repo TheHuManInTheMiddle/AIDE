@@ -31,13 +31,13 @@ Den permanenta plugin-mappen hålls ren — .gbp-filen är källan,
 temp/ är bara en extraherad arbetskopia som kan raderas och
 återskapas fritt utan att något går förlorat.
 
-SÄKERHET: skyddar mot ZIP path traversal (samma försiktighetsprincip
-som AIDE:s egen ensure_within_export_dir i core/security.py, fast
-här för INKOMMANDE data istället för utgående export). Ett trasigt
-eller ogiltigt .gbp-paket kraschar aldrig AIDE:s uppstart (avsnitt 27
-i originalspecen) — felet bubblar upp som ett vanligt undantag som
-plugin_loader.py fångar och loggar, exakt som en trasig main_plugin.py
-redan hanteras idag.
+SÄKERHET: skyddar mot ZIP path traversal och orimliga arkivstorlekar
+(samma försiktighetsprincip som AIDE:s egen ensure_within_export_dir i
+core/security.py, fast här för INKOMMANDE data istället för utgående
+export). Ett trasigt eller ogiltigt .gbp-paket kraschar aldrig AIDE:s
+uppstart (avsnitt 27 i originalspecen) — felet bubblar upp som ett
+vanligt undantag som plugin_loader.py fångar och loggar, exakt som en
+trasig main_plugin.py redan hanteras idag.
 """
 
 from __future__ import annotations
@@ -46,6 +46,9 @@ import os
 import shutil
 import sys
 import zipfile
+
+MAX_GBP_ENTRIES = 10_000
+MAX_GBP_UNCOMPRESSED_BYTES = 250 * 1024 * 1024  # 250 MB
 
 
 class GbpRuntime:
@@ -144,10 +147,28 @@ class GbpRuntime:
 
         try:
             with zipfile.ZipFile(gbp_path, "r") as archive:
-                # Skydd mot ZIP path traversal.
+                members = archive.infolist()
+
+                if len(members) > MAX_GBP_ENTRIES:
+                    raise ValueError(
+                        f"GBP-paketet innehåller för många poster ({len(members)} > {MAX_GBP_ENTRIES})"
+                    )
+
+                total_uncompressed = 0
                 temp_root = os.path.realpath(temp_dir)
 
-                for member in archive.infolist():
+                for member in members:
+                    if member.file_size < 0:
+                        raise ValueError(
+                            f"Ogiltig filstorlek i GBP-paketet: {member.filename}"
+                        )
+                    total_uncompressed += member.file_size
+                    if total_uncompressed > MAX_GBP_UNCOMPRESSED_BYTES:
+                        raise ValueError(
+                            f"GBP-paketet överskrider max uppackad storlek ({MAX_GBP_UNCOMPRESSED_BYTES} bytes)"
+                        )
+
+                    # Skydd mot ZIP path traversal.
                     member_path = os.path.realpath(
                         os.path.join(temp_dir, member.filename)
                     )
